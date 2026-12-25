@@ -8,11 +8,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var panel: Panel?
     private var closed = Date.distantPast
     private var hotkey = false
+    /// Apps with their own speaker. macOS before 14.2 cannot do it, and then the window has no apps.
+    var routes: Routes?
+    var findApps: (@escaping @MainActor ([String: SoundApp]) -> Void) -> Void = { done in
+        DispatchQueue.global(qos: .userInitiated).async {
+            let apps = soundApps()
+            DispatchQueue.main.async { done(apps) }
+        }
+    }
     // lazy, so that the self-check adds no icon
     private lazy var icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         registerKey()
+        if #available(macOS 14.2, *) { routes = Routes(.real) }
         NSApp.mainMenu = editMenu()
         let image = Solar.speaker.image(18)
         image.accessibilityDescription = "Audio Switch"
@@ -120,6 +129,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = Panel(picker) { [weak self] in self?.hide() }
         // weak: they may arrive after the window has closed
         if all.contains(where: { $0.kind == .bluetooth }) { picker.reader = batteries { [weak picker] in picker?.batteries = $0 } }
+        guard routes != nil else { return }
+        picker.assign = { [weak self] in self?.assign($0, $1) }
+        picker.cancel = { [weak self] closing in
+            self?.panel?.settling = false
+            if closing { self?.routes?.leave() } else { self?.routes?.cancel() }
+        }
+        picker.isFinding = true
+        routes?.retry()
+        findApps { [weak self, weak panel] apps in
+            guard let self, let panel else { return }
+            panel.show(rows(apps, all))
+            routes?.onChange = { [weak self, weak panel] in
+                if let self, let panel { panel.picker.refresh(rows(apps, all)) }
+            }
+        }
+    }
+
+    /// Those with sound, and any the user has set, so that each choice can be undone.
+    private func rows(_ apps: [String: SoundApp], _ devices: [Device]) -> [AppRow] {
+        guard let routes else { return [] }
+        let listed = apps.values.filter { $0.inDock || !$0.playing.isEmpty }.map(\.key)
+        return Set(listed).union(routes.choices.keys).map { key in
+            let choice = routes.choices[key], app = apps[key] ?? SoundApp(key: key, name: choice?.name ?? key)
+            var row = AppRow(app: app, name: app.name, speaker: choice?.speaker)
+            if let choice {
+                let device = devices.first { $0.side == .output && $0.uid == choice.speaker }
+                row.status = if let device {
+                    if !routes.isAllowed, app.playsOn != [device.audio] { "Needs permission" } else {
+                        switch routes.state(key) { case .fine: device.name; case .waiting: "Waiting for sound"; case .failed: "Could not switch" }
+                    }
+                } else { "Not connected" }
+            }
+            return row
+        }
+        .sorted { ($0.name.localizedLowercase, $0.app.key) < ($1.name.localizedLowercase, $1.app.key) }
+    }
+
+    private func assign(_ row: AppRow, _ device: Device?) {
+        guard let routes, let picker = panel?.picker else { return }
+        guard let device else {
+            routes.clear(row.app.key)
+            return hide()
+        }
+        // already there by itself needs no permission
+        guard !routes.isAllowed, row.app.playsOn != [device.audio] else { return send(row, to: device, first: false) }
+        guard !row.app.playing.isEmpty else { return picker.problem = "Play something in \(row.name), then open this again." }
+        picker.message = Message(
+            title: "macOS will ask for your permission",
+            text: "To play \(row.name) on another speaker, Audio Switch has to receive its sound. macOS calls this recording audio. Nothing is saved or sent.",
+            action: "Continue") { [weak self] in self?.send(row, to: device, first: true) }
+    }
+
+    private func send(_ row: AppRow, to device: Device, first: Bool) {
+        guard let routes, let panel else { return }
+        let picker = panel.picker
+        if first { picker.message = Message(title: "Waiting for sound from \(row.name)", text: "If macOS asks, choose Allow. Keep \(row.name) playing.") }
+        picker.waiting = row.name
+        // macOS's question takes the focus, which must not close the window
+        panel.settling = first
+        routes.choose(row.app, name: row.name, device.uid) { [weak self, weak panel] outcome in
+            guard let self, let panel, self.panel === panel else { return }
+            picker.waiting = nil
+            panel.settling = false
+            if panel.isVisible, first, outcome != .done { panel.makeKeyAndOrderFront(nil) }
+            switch outcome {
+            case .done: hide()
+            case .failed:
+                picker.message = nil
+                picker.problem = "Could not switch \(row.name) to \(device.name)."
+            case .later:
+                picker.message = Message(
+                    title: "\(row.name) is quiet now",
+                    text: "Your choice is kept. \(row.name) moves to \(device.name) when it plays. If you hear it now, allow Audio Switch in System Settings, Privacy & Security, Screen & System Audio Recording.",
+                    action: "Open System Settings", run: openSettings)
+            case .silent:
+                picker.message = Message(
+                    title: "No sound came from \(row.name)",
+                    text: "It stays on the speaker it had. Check that it is playing. Then allow Audio Switch in System Settings, Privacy & Security, Screen & System Audio Recording, and try again.",
+                    action: "Open System Settings", run: openSettings)
+            }
+        }
+    }
+
+    private func openSettings() {
+        hide()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // macOS gives every app its own speaker back when this program ends, so it ends even if a sound call hangs
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { _exit(0) }
+        routes?.stop()
+        if #available(macOS 14.2, *) { Route.finish() }
     }
 
     func hide() {
@@ -127,6 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.panel = nil
         closed = .now
         panel.picker.stop()
+        routes?.onChange = {}
         let hadFocus = panel.isKeyWindow
         panel.orderOut(nil)
         // gives the focus back to the app that had it; after a click elsewhere, the focus is already on its way there

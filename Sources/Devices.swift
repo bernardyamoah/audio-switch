@@ -21,17 +21,21 @@ struct Device: Identifiable, Equatable {
     var isMuted = false
     /// The Bluetooth address, which finds its battery.
     var bluetooth: String? = nil
+    /// Stays the same when it is unplugged and comes back.
+    var uid = ""
+    /// Made of several devices, such as a Multi-Output Device.
+    var isCombined = false
     // a headset is both an output and an input under one number
     var id: String { "\(side.rawValue) \(audio)" }
 }
 
-private let system = AudioObjectID(kAudioObjectSystemObject)
+let system = AudioObjectID(kAudioObjectSystemObject)
 
-private func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
 }
 
-private func number(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32 {
+func number(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> UInt32 {
     var value: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size), at = address(selector, scope)
     return AudioObjectGetPropertyData(object, &at, 0, nil, &size, &value) == noErr ? value : 0
 }
@@ -42,13 +46,13 @@ private func mainVolume(_ device: AudioDeviceID) -> Int? {
     return Int((value * 100).rounded())
 }
 
-private func text(_ device: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+func text(_ device: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
     var value: Unmanaged<CFString>?, size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size), at = address(selector)
     guard AudioObjectGetPropertyData(device, &at, 0, nil, &size, &value) == noErr, let value else { return nil }
     return value.takeRetainedValue() as String
 }
 
-private func kind(_ device: AudioDeviceID) -> Device.Kind {
+func kind(_ device: AudioDeviceID) -> Device.Kind {
     switch number(device, kAudioDevicePropertyTransportType) {
     case kAudioDeviceTransportTypeBuiltIn: .builtIn
     case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: .bluetooth
@@ -92,15 +96,19 @@ func devices(_ side: Side) -> [Device] {
     guard AudioObjectGetPropertyData(system, &at, 0, nil, &size, &all) == noErr else { return [] }
     let current = number(system, side.selector)
     return all.filter { device in
+        // the private ones that carry an app to its speaker
+        if text(device, kAudioDevicePropertyDeviceUID)?.hasPrefix(routePrefix) == true { return false }
         var streams: UInt32 = 0, at = address(kAudioDevicePropertyStreams, side.scope)
         return AudioObjectGetPropertyDataSize(device, &at, 0, nil, &streams) == noErr && streams > 0
     }
     .map { audio in
         let kind = kind(audio)
         var device = Device(side: side, audio: audio, name: text(audio, kAudioObjectPropertyName) ?? "Unknown device", kind: kind, isCurrent: audio == current)
+        device.uid = text(audio, kAudioDevicePropertyDeviceUID) ?? ""
+        device.isCombined = number(audio, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAggregate
         device.readVolume()
         // its identifier is "AA-BB-CC-DD-EE-FF:output"
-        if kind == .bluetooth { device.bluetooth = text(audio, kAudioDevicePropertyDeviceUID).map { $0.prefix(17).replacing("-", with: ":").uppercased() } }
+        if kind == .bluetooth { device.bluetooth = device.uid.prefix(17).replacing("-", with: ":").uppercased() }
         return device
     }
     .sorted { ($0.kind == .virtual ? 1 : 0, $0.name, $0.audio) < ($1.kind == .virtual ? 1 : 0, $1.name, $1.audio) }

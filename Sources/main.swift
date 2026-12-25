@@ -30,7 +30,7 @@ import AppKit
         autoreleasepool {
             app.build(all)
             (panel, picker) = (app.panel, app.panel?.picker)
-            precondition(panel != nil && picker?.shown == all && volumeChanged != nil)
+            precondition(panel != nil && picker?.rows == all.map(Row.device) && volumeChanged != nil)
             panel?.contentView?.layoutSubtreeIfNeeded()
             // a device that is gone: the window stays open and says so
             picker?.choose(device(.max))
@@ -42,6 +42,9 @@ import AppKit
         while panel != nil || picker != nil, limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
         precondition(panel == nil && picker == nil)
     }
+    checkRoute()
+    checkRoutes()
+    checkWindow()
     print("ok")
 }
 

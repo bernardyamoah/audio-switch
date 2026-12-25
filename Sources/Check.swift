@@ -1,0 +1,695 @@
+import AppKit
+import CoreAudio
+
+// The self-check for apps on their own speaker. It uses made-up apps and outputs: no tap, sound or permission.
+
+/// Which channels get the sound, and that listening alone plays nothing.
+@MainActor func checkRoute() {
+    func play(_ route: OpaquePointer, inputs: [[Float]?], wide: UInt32, outputs: [UInt32]) -> [[Float]] {
+        let frames = 1000
+        let take = AudioBufferList.allocate(maximumBuffers: max(inputs.count, 1)), give = AudioBufferList.allocate(maximumBuffers: outputs.count)
+        take.count = inputs.count
+        for (i, input) in inputs.enumerated() {
+            let data = input.map { samples in
+                let data = UnsafeMutablePointer<Float>.allocate(capacity: frames * Int(wide))
+                for f in 0..<frames * Int(wide) { data[f] = samples[f % Int(wide)] }
+                return data
+            }
+            take[i] = AudioBuffer(mNumberChannels: wide, mDataByteSize: UInt32(frames * 4) * wide, mData: data)
+        }
+        for (i, channels) in outputs.enumerated() {
+            let data = UnsafeMutablePointer<Float>.allocate(capacity: frames * Int(channels))
+            data.initialize(repeating: 9, count: frames * Int(channels))
+            give[i] = AudioBuffer(mNumberChannels: channels, mDataByteSize: UInt32(frames * 4) * channels, mData: data)
+        }
+        var time = AudioTimeStamp()
+        _ = route_play(0, &time, take.unsafePointer, &time, give.unsafeMutablePointer, &time, UnsafeMutableRawPointer(route))
+        // the last frame, after the fade
+        let last = give.map { buffer in Array(UnsafeBufferPointer<Float>(buffer).suffix(Int(buffer.mNumberChannels))) }
+        for buffer in Array(take) + Array(give) { buffer.mData?.deallocate() }
+        free(take.unsafeMutablePointer)
+        free(give.unsafeMutablePointer)
+        return last
+    }
+    let stereo = route_new(48000, 0, 1, true)!, third = route_new(48000, 2, 3, true)!, ear = route_new(48000, 0, 1, false)!
+    precondition(play(stereo, inputs: [[0.25, 0.75]], wide: 2, outputs: [2]) == [[0.25, 0.75]])
+    precondition(play(stereo, inputs: [[0.5]], wide: 1, outputs: [2]) == [[0.5, 0.5]])
+    precondition(play(stereo, inputs: [[0.25, 0.75]], wide: 2, outputs: [1]) == [[0.5]])
+    // each channel in a buffer of its own; and the output's own input comes first and is switched off
+    precondition(play(stereo, inputs: [nil, [0.25, 0.75]], wide: 2, outputs: [1, 1]) == [[0.25], [0.75]])
+    precondition(play(third, inputs: [[0.25, 0.75]], wide: 2, outputs: [4]) == [[0, 0, 0.25, 0.75]])
+    precondition(play(third, inputs: [[0.25, 0.75]], wide: 2, outputs: [2, 2]) == [[0, 0], [0.25, 0.75]])
+    precondition(play(stereo, inputs: [nil], wide: 2, outputs: [2]) == [[0, 0]] && play(stereo, inputs: [], wide: 2, outputs: [2]) == [[0, 0]])
+    // channels that the output no longer has
+    precondition(play(third, inputs: [[0.25, 0.75]], wide: 2, outputs: [2]) == [[0.25, 0.75]] && play(third, inputs: [[0.25, 0.75]], wide: 2, outputs: [1, 1, 1]) == [[0.25], [0.75], [0]])
+    precondition(play(ear, inputs: [[0, 0.1]], wide: 2, outputs: [2]) == [[0, 0]] && route_hearing(ear) == route_sound)
+
+    // silence: 2 s before any sound, 5 s after it, also when nothing is delivered at all; sound ends it at once
+    let quiet = route_new(48000, 0, 1, true)!
+    func silence(_ thousands: Int, missing: Bool = false) { for _ in 0..<thousands { _ = play(quiet, inputs: [missing ? nil : [0, 0]], wide: 2, outputs: [2]) } }
+    var news = 0
+    // every change wakes the waiting thread once
+    func expect(_ hearing: Hearing, changes: Int) {
+        precondition(route_hearing(quiet) == hearing)
+        news += changes
+    }
+    silence(95); expect(route_nothing_yet, changes: 0)
+    silence(1); expect(route_silence, changes: 1)
+    _ = play(quiet, inputs: [[0, 0.001]], wide: 2, outputs: [2]); expect(route_sound, changes: 1)
+    silence(239); expect(route_sound, changes: 0)
+    silence(1, missing: true); expect(route_silence, changes: 1)
+    _ = play(quiet, inputs: [[0.5, 0]], wide: 2, outputs: [2]); expect(route_sound, changes: 1)
+    silence(200)
+    route_recount(quiet)
+    silence(95); expect(route_nothing_yet, changes: 0)
+    for _ in 0..<news { precondition(route_wait(quiet)) }
+    route_end(quiet)
+    precondition(!route_wait(quiet))
+    route_free(quiet)
+    [stereo, third, ear].forEach(route_free)
+}
+
+/// Stands in for macOS, on a made-up clock. Its routes run the real sound code of route.c. Reports, stops and looks come
+/// at once, or with `isSlow` up to a second later and in any order.
+@MainActor final class FakeWorld {
+    final class FakeRoute: Playing {
+        let world: FakeWorld, app: SoundApp, speaker: Speaker, plays: Bool, report: @MainActor (RouteEvent) -> Void
+        private(set) var begun: Date?
+        var isStale = false, stops = 0, hangs: Bool
+        /// It takes the app's sound now, and if it plays, silences the app elsewhere.
+        private(set) var runs = false
+        private var told = route_nothing_yet
+        nonisolated(unsafe) private let sound = route_new(100, 0, 1, true)!
+
+        init(_ world: FakeWorld, _ app: SoundApp, _ speaker: Speaker, _ plays: Bool, _ report: @escaping @MainActor (RouteEvent) -> Void) {
+            (self.world, self.app, self.speaker, self.plays, self.report) = (world, app, speaker, plays, report)
+            hangs = world.hanging.contains(app.key)
+            if !hangs { world.later { self.begin() } }
+        }
+        deinit { route_free(sound) }
+
+        /// A start that hangs goes on when it is let go. The real one stops right after, if it was told to meanwhile.
+        func begin() {
+            hangs = false
+            guard stops == 0, begun == nil else { return }
+            (begun, runs) = (world.date, true)
+            report(.changed)
+        }
+        var hearing: Hearing { route_hearing(sound) }
+        func recount() { route_recount(sound) }
+        func stop() {
+            stops += 1
+            world.later { self.runs = false }
+        }
+        /// Half a second in the sound thread.
+        func hear(_ sounds: Bool) {
+            guard runs else { return }
+            var samples = [Float](repeating: sounds ? 0.5 : 0, count: 100), out = samples, time = AudioTimeStamp()
+            samples.withUnsafeMutableBytes { samples in
+                out.withUnsafeMutableBytes { out in
+                    var take = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 400, mData: samples.baseAddress))
+                    var give = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 400, mData: out.baseAddress))
+                    _ = route_play(0, &time, &take, &time, &give, &time, UnsafeMutableRawPointer(sound))
+                }
+            }
+            if hearing != told {
+                told = hearing
+                world.later { self.report(.changed) }
+            }
+        }
+    }
+    var scene = Routes.Scene(), permitted = true, allowed = false, saved: [String: Routes.Choice] = [:]
+    var made: [FakeRoute] = [], watched: Set<Routes.Watch> = [], looks = 0
+    /// Not told to stop yet.
+    var live: [FakeRoute] { made.filter { $0.stops == 0 } }
+    /// `quiet` apps hold their sound open and play nothing. For `hanging` ones, no start comes to its end.
+    var quiet: Set<String> = [], hanging: Set<String> = [], isSlow = false
+    /// Gets the notifications, and only those it watches.
+    weak var routes: Routes?
+    private(set) var clock = 0.0
+    private var events: [(at: Double, act: @MainActor () -> Void)] = [], timers: [(at: Double, timer: Timer)] = []
+    /// For how long each app's sound has now been heard nowhere, and twice.
+    private var lost: [String: Double] = [:], doubled: [String: Double] = [:]
+    var date: Date { Date(timeIntervalSinceReferenceDate: clock) }
+
+    func later(_ act: @escaping @MainActor () -> Void) { events.append((clock + (isSlow ? Double.random(in: 0...1) : 0), act)) }
+    func isHeard(_ key: String) -> Bool { !(scene.apps[key]?.playing.isEmpty ?? true) && !quiet.contains(key) }
+
+    var world: Routes.World {
+        .init(load: { self.saved }, save: { self.saved = $0 }, isAllowed: { self.allowed }, allowed: { self.allowed = true },
+              route: { self.made.append(FakeRoute(self, $0, $1, $2, $3)); return self.made.last! },
+              watch: { if $1 { precondition(self.watched.insert($0).inserted) } else { precondition(self.watched.remove($0) != nil) } },
+              now: { self.date },
+              timer: { seconds, repeats, act in
+                  let timer = Timer(timeInterval: seconds, repeats: repeats) { _ in MainActor.assumeIsolated(act) }
+                  self.timers.append((self.clock + seconds, timer))
+                  return timer
+              },
+              look: { wanted, done in
+                  self.looks += 1
+                  let seen = Routes.Scene(apps: self.scene.apps, speakers: self.scene.speakers.filter { wanted.contains($0.key) })
+                  if self.isSlow { self.later { done(seen) } } else { done(seen) }
+              })
+    }
+    func play(_ key: String, _ objects: Set<AudioObjectID>, playing: Bool = true, on speaker: AudioDeviceID = 1) {
+        let old = scene.apps[key]
+        scene.apps[key] = SoundApp(key: key, name: key, objects: objects, playing: playing ? objects : [], playsOn: playing ? [speaker] : [])
+        if old?.objects != objects { notify(system, kAudioHardwarePropertyProcessObjectList) }
+        for object in objects where old?.playing.contains(object) != playing { notify(object, kAudioProcessPropertyIsRunningOutput) }
+        for object in objects where old?.playsOn != scene.apps[key]?.playsOn { notify(object, kAudioProcessPropertyDevices) }
+    }
+    func end(_ key: String) {
+        scene.apps[key] = nil
+        notify(system, kAudioHardwarePropertyProcessObjectList)
+    }
+    func plug(_ audio: AudioDeviceID, rate: Double = 48000, channels: Int = 2) {
+        let old = scene.speakers["\(audio)"]
+        scene.speakers["\(audio)"] = Speaker(audio: audio, uid: "\(audio)", rate: rate, kind: .other, channels: channels)
+        if old == nil { notify(system, kAudioHardwarePropertyDevices) }
+        if old?.rate != rate { notify(audio, kAudioDevicePropertyNominalSampleRate) }
+        if old?.channels != channels { notify(audio, kAudioDevicePropertyStreamConfiguration) }
+    }
+    func unplug(_ audio: AudioDeviceID) {
+        scene.speakers["\(audio)"] = nil
+        notify(system, kAudioHardwarePropertyDevices)
+    }
+    private func notify(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
+        if watched.contains(where: { $0.object == object && $0.selector == selector }) { later { self.routes?.update() } }
+    }
+
+    /// Time passes in steps of half a second, one at least.
+    func pass(_ seconds: Double) {
+        for _ in 0...Int(seconds * 2) {
+            catchUp()
+            for one in made { one.hear(permitted && isHeard(one.app.key) && !scene.apps[one.app.key]!.playing.isDisjoint(with: one.app.objects)) }
+            catchUp()
+            for key in scene.apps.keys {
+                let silencing = made.filter { $0.runs && $0.plays && $0.app.key == key && !scene.apps[key]!.playing.isDisjoint(with: $0.app.objects) }
+                let heard = silencing.filter { permitted && scene.speakers[$0.speaker.uid] != nil }.count
+                lost[key] = isHeard(key) && !silencing.isEmpty && heard == 0 ? lost[key, default: 0] + 0.5 : 0
+                doubled[key] = isHeard(key) && heard > 1 ? doubled[key, default: 0] + 0.5 : 0
+                // 5 s of silence, and three things that each may come a second late
+                precondition(lost[key]! <= 8.5 && doubled[key]! <= 1.5, "\(key): heard nowhere for \(lost[key]!) s, twice for \(doubled[key]!) s")
+            }
+            made.removeAll { $0.stops > 0 && !$0.runs && !$0.hangs }
+            clock += 0.5
+        }
+    }
+    /// Everything that is due by now, also what that leads to.
+    private func catchUp() {
+        while true {
+            timers.removeAll { !$0.timer.isValid }
+            if let place = events.indices.filter({ events[$0].at <= clock }).min(by: { events[$0].at < events[$1].at }) {
+                events.remove(at: place).act()
+            } else if let place = timers.firstIndex(where: { $0.at <= clock }) {
+                timers[place].at += max(timers[place].timer.timeInterval, 0.5)
+                timers[place].timer.fire()
+            } else { return }
+        }
+    }
+}
+
+@MainActor func checkRoutes() {
+    precondition(appBundle(of: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder")?.bundleIdentifier == "com.apple.finder" && appBundle(of: "/usr/bin/true") == nil)
+    // the undocumented call gives an error, nothing, or a process that is no app: the process itself decides
+    if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier {
+        for answer: pid_t in [-1, 0, 1, .max, finder] { precondition(owner(of: finder) { _ in answer }?.bundleIdentifier == "com.apple.finder") }
+        precondition(owner(of: getpid()) { _ in finder }?.bundleIdentifier == "com.apple.finder" && owner(of: finder, responsible: nil) != nil)
+    }
+
+    // no choice: nothing exists and nobody looks
+    var fake = FakeWorld()
+    var routes = Routes(fake.world)
+    routes.update()
+    precondition(routes.exists == (0, 0, false) && fake.looks == 0)
+
+    func settle(_ seconds: Double = 2) { fake.pass(seconds) }
+    var outcome: Routes.Outcome?
+    func choose(_ key: String, _ speaker: String) {
+        outcome = nil
+        routes.choose(fake.scene.apps[key]!, name: key, speaker) { outcome = $0 }
+    }
+
+    // the first choice only listens until sound comes, then takes over
+    [1, 2, 3].forEach { fake.plug($0) }
+    fake.play("music", [10, 11])
+    choose("music", "2")
+    precondition(fake.live.count == 1 && !fake.live[0].plays && outcome == nil && !fake.allowed)
+    settle()
+    precondition(fake.live.count == 1 && fake.live[0].plays && fake.allowed)
+    precondition(outcome == .done && routes.exists == (1, fake.watched.count, false) && fake.saved["music"]?.speaker == "2")
+
+    // unplugged: the app is let go at once; back again: the choice resumes
+    fake.scene.speakers["2"] = nil
+    routes.update()
+    precondition(fake.live.isEmpty && routes.choices["music"] != nil)
+    fake.plug(2)
+    routes.update()
+    precondition(fake.live.count == 1 && fake.live[0].plays)
+    settle()
+
+    // another rate, a helper that was not there, or a tap of another rate: a new route, and never two
+    fake.plug(2, rate: 44100)
+    routes.update()
+    precondition(fake.live.count == 1 && fake.live[0].speaker.rate == 44100)
+    fake.play("music", [12])
+    routes.update()
+    precondition(fake.live.count == 1 && fake.live[0].app.objects == [12])
+    fake.live[0].isStale = true
+    routes.update()
+    precondition(fake.live.count == 1 && !fake.live[0].isStale)
+
+    fake.plug(2, channels: 6)
+    routes.update()
+    precondition(fake.live.count == 1 && fake.live[0].speaker.channels == 6)
+    // a rate that never settles is given up, and the window says so; a new start of the app is a new chance
+    settle(0)
+    for _ in 0..<4 {
+        fake.live.first?.isStale = true
+        routes.update()
+    }
+    precondition(fake.live.isEmpty && routes.state("music") == .failed)
+    fake.play("music", [12], playing: false)
+    routes.update()
+    fake.play("music", [12])
+    routes.update()
+    settle()
+    precondition(fake.live.count == 1 && routes.state("music") == .fine)
+
+    // a second app; the first follows the computer again; an app that plays there already needs no help
+    fake.play("game", [20])
+    choose("game", "3")
+    settle()
+    precondition(fake.live.count == 2 && outcome == .done)
+    fake.play("music", [12], on: 2)
+    routes.update()
+    precondition(fake.live.map(\.app.key) == ["game"])
+    fake.play("music", [12], on: 1)
+    routes.update()
+    precondition(fake.live.count == 2)
+    routes.clear("music")
+    precondition(fake.live.map(\.app.key) == ["game"] && fake.saved.keys.sorted() == ["game"])
+
+    // a pause keeps the route for a while, the end of the app does not
+    fake.play("game", [20], playing: false)
+    routes.update()
+    precondition(fake.live.count == 1)
+    fake.scene.apps["game"] = nil
+    routes.update()
+    precondition(fake.live.isEmpty)
+
+    // only silence: the app gets its own speaker back while this listens on
+    fake.permitted = false
+    fake.play("game", [21])
+    routes.update()
+    precondition(fake.live.count == 1 && fake.live[0].plays)
+    settle(3)
+    precondition(fake.live.count == 1 && !fake.live[0].plays && routes.state("game") == .waiting)
+    fake.permitted = true
+    settle()
+    precondition(fake.live.count == 1 && fake.live[0].plays && routes.state("game") == .fine)
+
+    // the permission is taken away in the middle of the music: not silent for longer than 5 s, and nothing starts muted after that
+    fake.permitted = false
+    settle(4)
+    precondition(fake.live[0].plays)
+    settle(2)
+    precondition(fake.live.count == 1 && !fake.live[0].plays && routes.state("game") == .waiting)
+    let before = fake.made.count
+    fake.play("other", [40])
+    fake.saved["other"] = nil
+    routes.choose(fake.scene.apps["other"]!, name: "other", "3") { _ in }
+    precondition(fake.made.count == before + 1 && !fake.made[before].plays)
+    routes.cancel()
+    // the window opens after it was given back
+    fake.permitted = true
+    routes.retry()
+    settle()
+    precondition(fake.live.map(\.app.key) == ["game"] && fake.live[0].plays)
+
+    // quiet for a while: it only listens, and takes over again with the next sound; the new route starts before the old one ends
+    fake.quiet = ["game"]
+    settle(6)
+    precondition(!fake.live[0].plays)
+    fake.quiet = []
+    settle()
+    precondition(fake.live.count == 1 && fake.live[0].plays)
+    // a pause is no silence: the same route goes on, and its count starts anew
+    let same = fake.live[0]
+    fake.play("game", [21], playing: false)
+    routes.update()
+    settle(20)
+    precondition(fake.live.first === same)
+    fake.quiet = ["game"]
+    fake.play("game", [21])
+    routes.update()
+    settle(1)
+    fake.quiet = []
+    settle()
+    precondition(fake.live.first === same && routes.state("game") == .fine)
+
+    // macOS's sound service restarts, but the news that the devices changed comes first: also the route made in between ends
+    fake.plug(3, rate: 44100)
+    routes.update()
+    let newer = fake.live[0]
+    precondition(newer !== same && same.stops == 1)
+    var nothing = address(kAudioHardwarePropertyServiceRestarted)
+    _ = restartedListener(system, 1, &nothing, nil)
+    let limit = Date(timeIntervalSinceNow: 5)
+    while same.stops == 0 || newer.stops == 0, limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    settle()
+    precondition(same.stops == 1 && newer.stops == 1 && fake.live.count == 1 && fake.live[0].plays && fake.made.count == 1)
+
+    // choosing for an app that holds its sound open: kept
+    fake.quiet = ["late"]
+    fake.play("late", [30])
+    choose("late", "3")
+    settle(8)
+    precondition(outcome == .later && routes.choices["late"] != nil && routes.state("late") == .waiting && !routes.exists.timer)
+    fake.quiet = []
+    settle()
+    precondition(routes.state("late") == .fine)
+    // the Mac's own output becomes the chosen one during the wait
+    fake.quiet = ["late"]
+    choose("late", "2")
+    fake.play("late", [30], on: 2)
+    routes.update()
+    precondition(outcome == .done && !fake.live.contains { $0.app.key == "late" })
+    routes.clear("late")
+    fake.quiet = []
+
+    // closing the window keeps a choice that only waits for sound
+    fake.quiet = ["late"]
+    fake.play("late", [30])
+    choose("late", "3")
+    routes.leave()
+    settle(60)
+    precondition(outcome == nil && routes.choices["late"] != nil)
+    routes.clear("late")
+    settle()
+
+    // failing starts are tried again a few times, not for ever
+    let failing = fake.live.first { $0.app.key == "game" }!, count = fake.made.count
+    failing.report(.failed)
+    routes.update()
+    precondition(fake.live.isEmpty && fake.made.count == count && routes.state("game") == .failed)
+    // its speaker goes and comes back: a new chance
+    fake.scene.speakers["3"] = nil
+    routes.update()
+    fake.plug(3)
+    routes.update()
+    precondition(fake.live.count == 1 && routes.state("game") != .failed)
+    routes.clear("game")
+    precondition(routes.exists == (0, 0, false) && fake.watched.isEmpty && fake.saved.isEmpty)
+
+    // permission refused: the choice is undone and the app was never silenced
+    fake = FakeWorld()
+    routes = Routes(fake.world)
+    (fake.permitted, fake.allowed) = (false, false)
+    [1, 2].forEach { fake.plug($0) }
+    fake.play("music", [10])
+    choose("music", "2")
+    settle(5)
+    precondition(outcome == nil && fake.live.count == 1)
+    settle(60)
+    precondition(outcome == .silent && fake.live.isEmpty && !fake.made.contains(where: \.plays) && fake.saved.isEmpty && fake.watched.isEmpty)
+    // an output that fails says so
+    choose("music", "2")
+    fake.live[0].report(.failed)
+    precondition(outcome == .failed && fake.live.isEmpty && fake.saved.isEmpty)
+
+    // after an update, remembered choices wait for the user and ask nothing
+    fake.saved = ["music": .init(speaker: "2", name: "music")]
+    routes = Routes(fake.world)
+    precondition(fake.live.isEmpty && !routes.isAllowed)
+    routes.stop()
+    fake.allowed = true
+    routes = Routes(fake.world)
+    precondition(fake.live.count == 1 && !fake.live[0].plays)
+    routes.stop()
+
+    // a start that hangs, such as one that waits for macOS's question, keeps nobody silenced and stops nobody else
+    fake = FakeWorld()
+    routes = Routes(fake.world)
+    [1, 2, 3].forEach { fake.plug($0) }
+    fake.play("music", [10])
+    choose("music", "2")
+    settle()
+    fake.play("game", [20])
+    choose("game", "3")
+    settle()
+    fake.hanging = ["music"]
+    fake.permitted = false
+    settle(6)
+    precondition(fake.live.first { $0.app.key == "music" }?.hangs == true && !fake.made.contains { $0.plays && $0.runs })
+    fake.permitted = true
+    settle(4)
+    precondition(routes.state("game") == .fine && routes.state("music") == .waiting)
+    fake.unplug(3)
+    routes.update()
+    settle(0)
+    precondition(!fake.made.contains(where: \.runs))
+    let hung = fake.made.first(where: \.hangs)!
+    routes.clear("music")
+    hung.begin()
+    settle(0)
+    precondition(!hung.runs && routes.state("music") == .fine)
+    // a speaker that needs long to wake is no quiet app; one that never wakes has failed
+    choose("music", "2")
+    settle(20)
+    precondition(outcome == nil)
+    fake.live[0].begin()
+    settle()
+    fake.hanging = []
+    settle()
+    precondition(outcome != .later)
+    fake.made.filter(\.hangs).forEach { $0.begin() }
+    settle()
+    precondition(outcome == .done && routes.state("music") == .fine)
+    fake.hanging = ["music"]
+    fake.plug(3)
+    choose("music", "3")
+    settle(32)
+    precondition(outcome == .failed && routes.choices["music"]?.speaker == "2")
+    routes.stop()
+
+    // the permission goes while nothing plays: of many short sounds, the first may be lost, no later one
+    for pause in [10.0, 40] {
+        fake = FakeWorld()
+        routes = Routes(fake.world)
+        fake.routes = routes
+        [1, 2].forEach { fake.plug($0) }
+        fake.play("alert", [10])
+        choose("alert", "2")
+        settle()
+        // it resumes on the same route, without a detour, and the silence of the pause does not count
+        fake.play("alert", [10], playing: false)
+        settle(pause)
+        let made = fake.live.first
+        fake.play("alert", [10])
+        settle(0)
+        precondition(fake.live.count == 1 && fake.live[0].plays && (pause > 30 || fake.live[0] === made))
+        settle()
+        precondition(routes.state("alert") == .fine)
+        fake.play("alert", [10], playing: false)
+        settle(pause)
+        fake.permitted = false
+        for sound in 0..<5 {
+            fake.play("alert", [10])
+            settle(1)
+            precondition(sound == 0 || !fake.made.contains(where: \.plays), "sound \(sound)")
+            fake.play("alert", [10], playing: false)
+            settle(pause)
+        }
+        routes.stop()
+    }
+
+    // a build whose fingerprint cannot be read never counts as allowed; that must not go round in circles
+    fake = FakeWorld()
+    var unreadable = fake.world
+    unreadable.isAllowed = { false }
+    routes = Routes(unreadable)
+    [1, 2].forEach { fake.plug($0) }
+    fake.play("music", [10])
+    choose("music", "2")
+    settle(4)
+    precondition(outcome == .done && fake.looks < 10)
+    routes.stop()
+
+    // the app begins to play while a look is under way: what that look saw is old, so there is another one
+    fake = FakeWorld()
+    var answers: [() -> Void] = []
+    var slow = fake.world
+    let look = slow.look
+    slow.look = { wanted, done in look(wanted) { scene in answers.append { done(scene) } } }
+    [1, 2].forEach { fake.plug($0) }
+    fake.play("music", [10], playing: false)
+    (fake.allowed, fake.saved) = (true, ["music": .init(speaker: "2", name: "music")])
+    routes = Routes(slow)
+    // the listeners are there after the first look, and lead to a second one
+    answers.removeFirst()()
+    precondition(answers.count == 1)
+    fake.play("music", [10])
+    routes.update()
+    while !answers.isEmpty { answers.removeFirst()() }
+    precondition(fake.live.count == 1)
+    routes.stop()
+
+    // whatever happens, in any order, late or never: the clock above stops at any app that is heard nowhere or twice.
+    // Once it is calm, there is one route for an app at most, and what should be on its speaker is there.
+    var dice = SystemRandomNumberGenerator()
+    fake = FakeWorld()
+    routes = Routes(fake.world)
+    (fake.routes, fake.isSlow) = (routes, true)
+    let keys = ["a", "b", "c"]
+    for step in 0..<8000 {
+        let place = Int.random(in: 0...2, using: &dice), key = keys[place], speaker = AudioDeviceID.random(in: 1...3, using: &dice)
+        // helpers come and go, but no two apps share one
+        let helper = AudioObjectID(10 * (place + 1) + Int.random(in: 0...2, using: &dice)), old = fake.scene.apps[key]
+        switch Int.random(in: 0..<16, using: &dice) {
+        case 0: fake.play(key, [helper], playing: Bool.random(using: &dice), on: speaker)
+        case 1, 2, 3: if let old { fake.play(key, old.objects, playing: old.playing.isEmpty, on: old.playsOn.first ?? speaker) }
+        case 4: fake.end(key)
+        case 5, 6: fake.plug(speaker, rate: Bool.random(using: &dice) ? 48000 : 44100, channels: Bool.random(using: &dice) ? 2 : 6)
+        case 7: fake.unplug(speaker)
+        case 8: if old != nil { choose(key, "\(speaker)") }
+        case 9: routes.clear(key)
+        case 10: fake.permitted.toggle()
+        case 11: if let one = fake.live.randomElement(using: &dice) { fake.later { one.report(.failed) } }
+        case 12: if fake.quiet.remove(key) == nil { fake.quiet.insert(key) }
+        case 13: if fake.hanging.remove(key) == nil { fake.hanging.insert(key) }
+        case 14: fake.made.filter(\.hangs).randomElement(using: &dice)?.begin()
+        default: Bool.random(using: &dice) ? routes.cancel() : routes.leave()
+        }
+        guard Int.random(in: 0..<5, using: &dice) == 0 else {
+            fake.pass(Double.random(in: 0...3, using: &dice))
+            continue
+        }
+        fake.pass(16)
+        for one in fake.live {
+            precondition(fake.scene.speakers[one.speaker.uid] == one.speaker && routes.choices[one.app.key]?.speaker == one.speaker.uid, "step \(step)")
+        }
+        for (key, choice) in routes.choices {
+            guard fake.permitted, fake.allowed, fake.isHeard(key), !fake.made.contains(where: { $0.hangs && $0.app.key == key }), let app = fake.scene.apps[key],
+                  let speaker = fake.scene.speakers[choice.speaker], app.playsOn != [speaker.audio], routes.state(key) != .failed else { continue }
+            precondition(fake.live.contains { $0.app.key == key && $0.plays } && routes.state(key) == .fine, "step \(step)")
+        }
+        let calm = fake.live.filter { !$0.hangs }
+        precondition(Set(calm.map(\.app.key)).count == calm.count && fake.made.allSatisfy { $0.stops <= 1 }, "step \(step)")
+        if routes.choices.isEmpty { precondition(fake.watched.isEmpty && fake.live.isEmpty, "step \(step)") }
+    }
+    routes.stop()
+    precondition(fake.live.isEmpty && fake.watched.isEmpty)
+}
+
+/// Both views, driven by keys and clicks.
+@MainActor func checkWindow() {
+    // Finder is on every Mac; an app that isn't there gets the drawn icon
+    precondition(appIcon("com.apple.finder") != nil && appIcon("no.such.app") == nil)
+    func output(_ audio: UInt32, _ name: String, current: Bool = false, combined: Bool = false) -> Device {
+        Device(side: .output, audio: audio, name: name, kind: .other, isCurrent: current, uid: "\(audio)", isCombined: combined)
+    }
+    let all = [output(1, "Desk", current: true), output(2, "Phones"), output(4, "Both", combined: true),
+               Device(side: .input, audio: 5, name: "Mic", kind: .other, isCurrent: true, uid: "5")]
+    let fake = FakeWorld(), app = AppDelegate()
+    [1, 2].forEach { fake.plug($0) }
+    fake.play("Music", [10])
+    fake.play("Quiet", [11], playing: false)
+    fake.saved = ["Gone": .init(speaker: "9", name: "Gone")]
+    app.routes = Routes(fake.world)
+    app.findApps = { $0(fake.scene.apps) }
+    func open() -> (Panel, Picker) { app.build(all); return (app.panel!, app.panel!.picker) }
+    func press(_ keys: UInt16..., held: Bool = false) {
+        for key in keys {
+            app.panel?.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!)
+        }
+    }
+    let up: UInt16 = 126, enter: UInt16 = 36, esc: UInt16 = 53, delete: UInt16 = 51
+
+    var (panel, picker) = open()
+    precondition(picker.sections.map(\.title) == ["Output", "Input", "Apps"] && picker.current?.name == "Phones" && picker.action == "Use for Output")
+    precondition(picker.sections[2].rows.map(\.name) == ["Gone", "Music", "Quiet"] && picker.details(picker.sections[2].rows[0]) == ["set to Not connected"])
+    picker.search = "app mus"
+    precondition(picker.rows.map(\.name) == ["Music"] && picker.action == "Choose speaker")
+    press(enter)
+    precondition(picker.picking?.name == "Music" && picker.search.isEmpty && picker.action == "Use for Music")
+    precondition(picker.rows.map(\.name) == ["Default", "Desk", "Phones"] && picker.isInUse(.follow) && picker.current?.name == "Desk")
+    // the second half of a double click does nothing
+    picker.click(picker.rows[2])
+    precondition(picker.message == nil && app.panel === panel)
+    press(delete, held: true)
+    precondition(picker.picking != nil)
+    press(delete)
+    precondition(picker.picking == nil && picker.current?.name == "Music")
+    press(up, up, up, up)
+    precondition(picker.current?.name == "Phones")
+
+    // the first time, macOS's question is explained before anything exists
+    picker.search = "music"
+    press(enter)
+    picker.search = "phones"
+    // long after the view turned, so that only the message can stop the click below
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: NSEvent.doubleClickInterval + 0.05))
+    press(enter)
+    precondition(picker.message?.action == "Continue" && fake.live.isEmpty && fake.saved.count == 1)
+    // the second half of a double click may not skip the explanation
+    picker.click(nil)
+    precondition(picker.message?.action == "Continue" && fake.live.isEmpty)
+    press(esc)
+    precondition(picker.message == nil && picker.picking != nil)
+    press(enter, enter)
+    precondition(picker.waiting == "Music" && panel.settling && fake.live.count == 1 && !fake.live[0].plays && picker.action == nil)
+    press(esc)
+    precondition(picker.waiting == nil && fake.live.isEmpty && fake.saved["Music"] == nil && app.panel === panel)
+    press(enter, enter)
+    fake.pass(2)
+    precondition(app.panel == nil && fake.live.count == 1 && fake.live[0].plays && fake.saved["Music"]?.speaker == "2")
+
+    // rows tell the truth while the window is open
+    (panel, picker) = open()
+    func status() -> String? { picker.apps.first { $0.name == "Music" }?.status }
+    precondition(status() == "Phones")
+    fake.permitted = false
+    fake.pass(6)
+    precondition(status() == "Waiting for sound" && !fake.live[0].plays)
+    fake.permitted = true
+    fake.pass(2)
+    precondition(status() == "Phones")
+    app.hide()
+
+    // now it says so, and Default undoes it
+    (panel, picker) = open()
+    precondition(picker.sections[2].rows.map { picker.details($0) } == [["set to Not connected"], ["set to Phones"], ["set to Default"]])
+    picker.search = "music"
+    press(enter)
+    precondition(picker.isInUse(picker.rows[2]) && picker.current?.name == "Default")
+    press(enter)
+    precondition(app.panel == nil && fake.live.isEmpty && fake.saved["Music"] == nil)
+
+    // refused: it says where to allow it
+    (fake.permitted, fake.allowed) = (false, false)
+    app.routes!.clear("Gone")
+    app.routes = Routes(fake.world)
+    (panel, picker) = open()
+    picker.search = "quiet"
+    press(enter, enter)
+    precondition(picker.problem?.contains("Play something") == true && fake.live.isEmpty)
+    press(esc)
+    picker.search = "music"
+    press(enter)
+    picker.search = "phones"
+    press(enter, enter)
+    fake.pass(60)
+    precondition(picker.message?.action == "Open System Settings" && fake.live.isEmpty && fake.saved.isEmpty)
+    press(esc, esc, esc, esc)
+    precondition(app.panel == nil && app.routes!.exists == (0, 0, false))
+    // the hotkey closes it while macOS still asks: nothing is left
+    (panel, picker) = open()
+    picker.search = "music"
+    press(enter)
+    picker.search = "phones"
+    press(enter, enter)
+    precondition(fake.live.count == 1 && panel.settling)
+    app.hide()
+    precondition(fake.live.isEmpty && fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
+}
