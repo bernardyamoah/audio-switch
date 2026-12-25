@@ -1,0 +1,147 @@
+name: Windows
+
+on:
+  push:
+    paths: ["windows/**"]
+  pull_request:
+    paths: ["windows/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Check the exe
+        run: |
+          $exe = Get-Item target/release/audio-switch.exe
+          "Size: {0:N0} KB" -f ($exe.Length / 1KB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          if ($exe.Length -gt 2MB) { throw "The exe is over 2 MB" }
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          if (-not $text.Contains("PerMonitorV2")) { throw "The manifest is not in the exe" }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/out" | Out-Null
+          Copy-Item $exe "$env:RUNNER_TEMP/out"
+
+      - name: Build the demo
+        run: cargo build --release --locked --features demo --target-dir target/demo
+
+      - name: Run both and take pictures
+        run: |
+          $ErrorActionPreference = "Stop"
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+              public struct Rect { public int Left, Top, Right, Bottom; }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
+              [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+              [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint kind);
+              public static IntPtr Find(IntPtr parent, string name) { return FindWindowEx(parent, IntPtr.Zero, name, null); }
+          }
+          '@
+          $none = [IntPtr]::Zero
+
+          function Wait-Until([scriptblock]$ready, [string]$problem) {
+              foreach ($n in 1..100) { if (& $ready) { return }; Start-Sleep -Milliseconds 100 }
+              throw $problem
+          }
+          # a second start has to open the window of the first
+          function Open-Picker {
+              Start-Process $exe -Wait
+              Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The window did not open"
+              Start-Sleep -Milliseconds 700
+              if ($app.HasExited) { throw "It crashed with $($app.ExitCode)" }
+              $window = [Win]::Find($none, "AudioSwitchPicker")
+              if ($window -eq $none) { throw "The window closed by itself" }
+              $window
+          }
+          function Wait-Closed { Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -eq $none } "The window did not close" }
+          function Close-Picker($window) {
+              [Win]::PostMessage($window, 0x10, $none, $none) | Out-Null
+              Wait-Closed
+          }
+          function Save-Picture($window, [string]$name) {
+              $rect = New-Object Win+Rect
+              [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+              $picture = New-Object Drawing.Bitmap ($rect.Right - $rect.Left + 40), ($rect.Bottom - $rect.Top + 40)
+              $canvas = [Drawing.Graphics]::FromImage($picture)
+              $canvas.CopyFromScreen($rect.Left - 20, $rect.Top - 20, 0, 0, $picture.Size)
+              $picture.Save("$env:RUNNER_TEMP/out/$name.png")
+              $canvas.Dispose()
+              $picture.Dispose()
+          }
+          function Write-Use([string]$when) {
+              $app.Refresh()
+              "{0}, {1}: working set {2:N1} MB, private {3:N1} MB" -f $name, $when, ($app.WorkingSet64 / 1MB), ($app.PrivateMemorySize64 / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          }
+
+          $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+          if (-not (Test-Path $theme)) { New-Item $theme -Force | Out-Null }
+
+          # the runner has no sound hardware, so the released exe shows its empty window
+          foreach ($name in "released", "demo") {
+              $exe = Resolve-Path $(if ($name -eq "demo") { "target/demo/release/audio-switch.exe" } else { "target/release/audio-switch.exe" })
+              $app = Start-Process $exe "--hidden" -PassThru
+              $null = $app.Handle # or its exit code is lost
+              Wait-Until { [Win]::Find($none, "AudioSwitchTray") -ne $none } "It did not start"
+              Start-Sleep 2
+              if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "--hidden opened the window" }
+              Write-Use "never opened"
+
+              foreach ($look in "light", "dark") {
+                  Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
+                  $window = Open-Picker
+                  Save-Picture $window "$name-$look"
+                  if ($look -eq "dark") { Write-Use "open" }
+                  Close-Picker $window
+              }
+              if ($name -eq "demo") {
+                  $window = Open-Picker
+                  [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]13, $none) | Out-Null
+                  Wait-Closed
+                  $window = Open-Picker
+                  Save-Picture $window "demo-switched"
+                  Close-Picker $window
+              }
+
+              $before = [Win]::GetGuiResources($app.Handle, 0)
+              foreach ($n in 1..10) { Close-Picker (Open-Picker) }
+              $after = [Win]::GetGuiResources($app.Handle, 0)
+              if ($after -gt $before + 5) { throw "Drawing objects leak: $before, then $after" }
+
+              Start-Sleep 2
+              Write-Use "hidden again"
+              $start = $app.TotalProcessorTime
+              Start-Sleep 10
+              $app.Refresh()
+              "{0}, hidden for 10 seconds: {1:N0} ms of CPU" -f $name, ($app.TotalProcessorTime - $start).TotalMilliseconds | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x10, $none, $none) | Out-Null
+              if (-not $app.WaitForExit(5000)) { throw "It did not quit" }
+              if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
+          }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: audio-switch-windows
+          path: ${{ runner.temp }}/out
