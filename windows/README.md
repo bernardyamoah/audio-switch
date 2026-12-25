@@ -1,6 +1,6 @@
 # Audio Switch for Windows
 
-A small window to pick the sound output or microphone, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
+A small window to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
 
 ## Run
 
@@ -15,7 +15,22 @@ Windows may warn you the first time, because the file is not signed. Choose More
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, untick that, quit, and delete the file.
+It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default, untick Start with Windows, quit, and delete the file.
+
+## One app on its own speaker
+
+Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to.
+
+1. Choose the app and press Return.
+2. Choose a speaker and press Return. Default makes the app follow the computer again.
+
+Esc goes back to the first list. So does Backspace when the search is empty.
+
+- Windows remembers the choice, also after a restart. Audio Switch saves nothing.
+- The choice is for the whole app. You can't send one Chrome tab to a different speaker from the others.
+- Some apps only change over when you pause and play again, or restart them. An app with its own speaker setting may ignore this one.
+- An app shows Not connected if its speaker is away. Until it is back, Windows normally plays the app on the default.
+- This uses a part of Windows that Microsoft does not document, so an update could break it. If Windows does not have it, the Apps list is not shown.
 
 ## Build
 
@@ -28,11 +43,14 @@ cargo build --release
 
 The file is `target\release\audio-switch.exe`. `cargo test` runs the checks, on a Mac too. `cargo build --release --features demo` builds a version with made-up devices, for screenshots.
 
+One test switches real devices and moves the sound of a real app. It changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`.
+
 ## Not tested yet
 
 It was written without a Windows computer. These need a try on a real one:
 
-- switching real devices, which uses a part of Windows that Microsoft does not document
+- real speakers, headphones and Bluetooth, since the tests only have a virtual sound card
+- giving Chrome, Spotify, a game or a Store app its own speaker
 - unplugging a device while the window is open
 - screens with different scaling
 - typing with an input method, such as Japanese

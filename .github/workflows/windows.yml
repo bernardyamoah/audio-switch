@@ -33,7 +33,7 @@ jobs:
         run: |
           $exe = Get-Item target/release/audio-switch.exe
           "Size: {0:N0} KB" -f ($exe.Length / 1KB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-          if ($exe.Length -gt 2MB) { throw "The exe is over 2 MB" }
+          if ($exe.Length -gt 1MB) { throw "The exe is over 1 MB" }
           $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
           if (-not $text.Contains("PerMonitorV2")) { throw "The manifest is not in the exe" }
           New-Item -ItemType Directory "$env:RUNNER_TEMP/out" | Out-Null
@@ -99,6 +99,19 @@ jobs:
                   AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref id, out found);
                   return found.GetName(0);
               }
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, System.Text.StringBuilder text);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+              // the texts of a native list, which are also what a screen reader gets
+              public static string[] Rows(IntPtr list) {
+                  string[] rows = new string[(int)SendMessage(list, 0x18B, IntPtr.Zero, IntPtr.Zero)];
+                  for (int n = 0; n < rows.Length; n++) {
+                      System.Text.StringBuilder text = new System.Text.StringBuilder((int)SendMessage(list, 0x18A, (IntPtr)n, IntPtr.Zero) + 1);
+                      SendMessage(list, 0x189, (IntPtr)n, text);
+                      rows[n] = text.ToString();
+                  }
+                  return rows;
+              }
+              public static int Chosen(IntPtr list) { return (int)SendMessage(list, 0x188, IntPtr.Zero, IntPtr.Zero); }
               public static IntPtr Find(IntPtr parent, string name) { return FindWindowEx(parent, IntPtr.Zero, name, null); }
           }
           '@
@@ -122,6 +135,28 @@ jobs:
           function Close-Picker($window) {
               [Win]::PostMessage($window, 0x10, $none, $none) | Out-Null
               Wait-Closed
+          }
+          $keys = @{ Back = 8; Return = 13; Escape = 27; Up = 38; Down = 40 }
+          function Send-Key($window, [string]$key) {
+              [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]$keys[$key], $none) | Out-Null
+              Start-Sleep -Milliseconds 300
+          }
+          function Send-Text($window, [string]$text) {
+              foreach ($letter in $text.ToCharArray()) { [Win]::PostMessage([Win]::Find($window, "Edit"), 0x102, [IntPtr][int]$letter, $none) | Out-Null }
+              Start-Sleep -Milliseconds 300
+          }
+          # the first row, the highlighted one and any other that has to be there
+          function Assert-Rows($window, [string]$first, [string]$chosen, [string]$other = $chosen) {
+              $list = [Win]::Find($window, "ListBox")
+              $rows = [Win]::Rows($list)
+              $at = [Win]::Chosen($list)
+              if ($rows[0] -ne $first -or $at -lt 0 -or $rows[$at] -ne $chosen -or $rows -notcontains $other) {
+                  throw "Expected '$first', then '$chosen' highlighted, and '$other'. Row $at is highlighted in: $($rows -join ' | ')"
+              }
+          }
+          function Show-Speakers($window, [string]$app) {
+              Send-Text $window $app
+              Send-Key $window "Return"
           }
           function Save-Picture($window, [string]$name) {
               $rect = New-Object Win+Rect
@@ -180,17 +215,27 @@ jobs:
               }
           }
 
+          function Start-Hidden {
+              $app = Start-Process $exe "--hidden" -PassThru
+              $null = $app.Handle # or its exit code is lost
+              Wait-Until { [Win]::Find($none, "AudioSwitchTray") -ne $none } "It did not start"
+              Start-Sleep 2
+              if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "--hidden opened the window" }
+              $app
+          }
+          function Stop-App {
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x10, $none, $none) | Out-Null
+              if (-not $app.WaitForExit(5000)) { throw "It did not quit" }
+              if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
+          }
+
           $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
           if (-not (Test-Path $theme)) { New-Item $theme -Force | Out-Null }
 
           # the runner has no sound hardware, so the released exe shows its empty window
           foreach ($name in "released", "demo") {
               $exe = Resolve-Path $(if ($name -eq "demo") { "target/demo/release/audio-switch.exe" } else { "target/release/audio-switch.exe" })
-              $app = Start-Process $exe "--hidden" -PassThru
-              $null = $app.Handle # or its exit code is lost
-              Wait-Until { [Win]::Find($none, "AudioSwitchTray") -ne $none } "It did not start"
-              Start-Sleep 2
-              if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "--hidden opened the window" }
+              $app = Start-Hidden
               Write-Use "never opened"
 
               foreach ($look in "light", "dark") {
@@ -203,6 +248,15 @@ jobs:
                       Test-Name $window "ListBox" 50008 "Sound devices"
                   }
                   if ($look -eq "dark") { Write-Use "open" }
+                  if ($name -eq "demo") {
+                      Assert-Rows $window "Output" "Studio Headphones, Output, volume 35%" "Chrome, App, set to Default"
+                      Show-Speakers $window "chrome"
+                      Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
+                      Save-Picture $window "demo-app-$look"
+                      # back by one key in light and by the other in dark, to the app it came from
+                      Send-Key $window $(if ($look -eq "light") { "Escape" } else { "Back" })
+                      Assert-Rows $window "Output" "Chrome, App, set to Default"
+                  }
                   Close-Picker $window
               }
               if ($name -eq "demo") {
@@ -211,11 +265,31 @@ jobs:
                   Wait-Closed
                   $window = Open-Picker
                   Save-Picture $window "demo-switched"
-                  Close-Picker $window
+                  Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
+
+                  Show-Speakers $window "chrome"
+                  Send-Key $window "Down"
+                  Send-Key $window "Return"
+                  Wait-Closed
+                  $window = Open-Picker
+                  Save-Picture $window "demo-app-set"
+                  Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Chrome, App, set to Studio Headphones"
+                  Show-Speakers $window "chrome"
+                  Assert-Rows $window "Chrome" "Default" "Studio Headphones, Output, in use, volume 35%"
+                  Send-Key $window "Return"
+                  Wait-Closed
+                  $window = Open-Picker
+                  Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Chrome, App, set to Default"
+                  Send-Key $window "Escape"
+                  Wait-Closed
               }
 
               $before = Get-Held
-              foreach ($n in 1..10) { Close-Picker (Open-Picker) }
+              foreach ($n in 1..10) {
+                  $window = Open-Picker
+                  if ($name -eq "demo") { Show-Speakers $window "game" }
+                  Close-Picker $window
+              }
               $after = Get-Held
               # Windows itself keeps a few between openings; one leaked at each opening goes past these
               $slack = @{ Drawing = 5; Windows = 5; Handles = 9; PrivateMB = 3 }
@@ -230,10 +304,24 @@ jobs:
               $app.Refresh()
               "{0}, hidden for 10 seconds: {1:N0} ms of CPU" -f $name, ($app.TotalProcessorTime - $start).TotalMilliseconds | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
 
-              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x10, $none, $none) | Out-Null
-              if (-not $app.WaitForExit(5000)) { throw "It did not quit" }
-              if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
+              Stop-App
           }
+
+          # many apps, names too long to fit, and a choice Windows refuses
+          $env:AUDIO_SWITCH_DEMO = "awkward"
+          $app = Start-Hidden
+          $window = Open-Picker
+          Send-Key $window "Up"
+          Send-Key $window "Up"
+          Assert-Rows $window "Output" "The Extraordinarily Long Name of Video Meeting Program Number 9, App, set to Living Room Television with Surround Sound (High Definition Audio Device)"
+          Save-Picture $window "awkward-end"
+          Send-Key $window "Return"
+          Send-Key $window "Up"
+          Send-Key $window "Return"
+          if ([Win]::Find($none, "AudioSwitchPicker") -eq $none) { throw "The window closed although the choice failed" }
+          Save-Picture $window "awkward-failed"
+          Close-Picker $window
+          Stop-App
           if ($wrong.Count) { throw ($wrong -join "`n") }
 
       - uses: actions/upload-artifact@v7
@@ -241,3 +329,30 @@ jobs:
         with:
           name: audio-switch-windows
           path: ${{ runner.temp }}/out
+
+  # a virtual sound card, so the real code can switch real devices
+  sound:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # the next step downloads this driver by address alone, so look at any change before trusting it
+      - name: Check the driver is the known one
+        run: |
+          $file = "$env:RUNNER_TEMP/cable.zip"
+          Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip -OutFile $file
+          $hash = (Get-FileHash $file).Hash
+          if ($hash -ne "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90") { throw "The driver has changed: $hash" }
+
+      - name: Install a virtual sound card
+        uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925
+
+      - name: Switch real devices and move an app
+        run: cargo test --locked switches_real_sound -- --ignored --nocapture 2>&1 | Tee-Object -Append $env:GITHUB_STEP_SUMMARY

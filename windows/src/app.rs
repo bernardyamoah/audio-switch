@@ -1,6 +1,6 @@
 //! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
 use crate::sound::{self, Sound};
-use crate::{List, RETURN, Row, Segment, Side, segments, solar};
+use crate::{List, RETURN, Row, Segment, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
@@ -294,13 +294,16 @@ struct Picker {
     /// An input method shows its text over the empty search field.
     composing: Cell<bool>,
     action_left: Cell<f32>,
+    /// What went wrong, shown in the bar until the next move.
+    problem: RefCell<Option<String>>,
 }
 
 impl Picker {
     fn open(app: &App) -> Result<()> {
         unsafe {
             let mut sound = Sound::new()?;
-            let list = List::new(sound.devices());
+            // apps are read once: one started later takes the focus, which closes this window
+            let list = List::new(sound.devices(), sound.apps());
             let mut pointer = POINT::default();
             let _ = GetCursorPos(&mut pointer);
             let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
@@ -313,7 +316,7 @@ impl Picker {
             // for every device, so the window keeps its size while you type
             let content: i32 = list.rows.iter().map(|row| px(row_height(row))).sum();
             let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
-            let height = (top + content + edge + px(BAR)).min(px(480.0)).min((area.bottom - area.top) * 8 / 10);
+            let height = (top + content + edge + px(BAR)).min(px(560.0)).min((area.bottom - area.top) * 8 / 10);
             let width = px(WIDTH).min(area.right - area.left);
             let (x, y) = ((area.left + area.right - width) / 2, area.top + (area.bottom - area.top) / 5);
 
@@ -406,6 +409,7 @@ impl Picker {
                 pressed: Cell::new(false),
                 composing: Cell::new(false),
                 action_left: Cell::new(f32::MAX),
+                problem: RefCell::new(None),
             });
             PICKER.set(Some(picker.clone()));
 
@@ -457,18 +461,17 @@ impl Picker {
     }
 
     fn label(&self, row: usize) -> HSTRING {
-        let list = self.list.borrow();
-        match &list.rows[row] {
-            Row::Heading(side) => side.title().into(),
-            Row::Message(text) => text.into(),
-            Row::Device(n) => (&list.devices[*n].label()).into(),
-        }
+        self.list.borrow().label(row).into()
     }
 
     fn show_chosen(&self) {
         // the highest number takes the highlight away
         let chosen = self.list.borrow().chosen.unwrap_or(usize::MAX);
         send(self.rows, LB_SETCURSEL, chosen, 0);
+        // the first one brings its heading along
+        if chosen == 1 {
+            send(self.rows, LB_SETTOPINDEX, 0, 0);
+        }
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
@@ -476,7 +479,11 @@ impl Picker {
     fn announce(&self) {
         // with no device to choose, the first row says why
         let chosen = self.list.borrow().chosen.unwrap_or(0);
-        let text = BSTR::from_wide(&self.label(chosen));
+        self.speak(&self.label(chosen).to_string());
+    }
+
+    fn speak(&self, text: &str) {
+        let text = BSTR::from(text);
         unsafe {
             if UiaClientsAreListening().as_bool()
                 && let Ok(provider) = UiaHostProviderFromHwnd(self.edit)
@@ -495,10 +502,16 @@ impl Picker {
     fn search(&self) {
         let mut text = [0u16; 256];
         let length = unsafe { GetWindowTextW(self.edit, &mut text) } as usize;
-        if self.list.borrow().search.is_empty() != (length == 0) {
+        let text = String::from_utf16_lossy(&text[..length]);
+        // so already when a change of view has emptied it
+        if text == self.list.borrow().search {
+            return;
+        }
+        if self.list.borrow().search.is_empty() != text.is_empty() {
             self.redraw_search();
         }
-        self.list.borrow_mut().filter(String::from_utf16_lossy(&text[..length]));
+        self.problem.take();
+        self.list.borrow_mut().filter(text);
         self.fill();
         self.announce();
     }
@@ -539,7 +552,10 @@ impl Picker {
             return;
         }
         if !new.iter().map(|d| &d.id).eq(old.iter().map(|d| &d.id)) {
-            let chosen = || self.list.borrow().current().map(|d| d.id.clone());
+            let chosen = || {
+                let list = self.list.borrow();
+                list.chosen.and_then(|row| list.key(row)).map(str::to_owned)
+            };
             let before = chosen();
             self.list.borrow_mut().replace(new);
             self.fill();
@@ -582,7 +598,7 @@ impl Picker {
     fn row_at(&self, l: LPARAM) -> Option<usize> {
         let point = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         let row = send(self.rows, LB_ITEMFROMPOINT, 0, l.0) as usize & 0xffff;
-        self.list.borrow().device(row)?;
+        self.list.borrow().key(row)?;
         unsafe { PtInRect(&self.place(row), point).as_bool() }.then_some(row)
     }
 
@@ -596,11 +612,13 @@ impl Picker {
         let Some(row) = self.row_at(l) else { return };
         let before = self.list.borrow_mut().chosen.replace(row);
         if before != Some(row) {
+            self.problem.take();
             self.show_chosen();
         }
     }
 
     fn step(&self, down: bool) {
+        self.problem.take();
         self.list.borrow_mut().step(down);
         self.show_chosen();
         self.announce();
@@ -609,13 +627,20 @@ impl Picker {
     /// Whether the key was for the list. While an input method is composing, Windows sends
     /// VK_PROCESSKEY in place of these keys, so they stay with it.
     fn key(&self, key: u16, l: LPARAM) -> bool {
+        // bit 30 marks a key that is held down
+        let held = l.0 & 1 << 30 != 0;
         match VIRTUAL_KEY(key) {
             VK_DOWN => self.step(true),
             VK_UP => self.step(false),
             VK_TAB => self.step(unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0),
-            // bit 30 marks a key that is held down
-            VK_RETURN if l.0 & 1 << 30 == 0 => self.confirm(),
+            VK_RETURN if !held => self.confirm(),
             VK_RETURN => {}
+            VK_ESCAPE | VK_BACK if self.list.borrow().search.is_empty() && self.list.borrow().picking.is_some() => {
+                // a key still held down was for the search it has just emptied
+                if !held {
+                    self.pick(None);
+                }
+            }
             VK_ESCAPE if self.list.borrow().search.is_empty() => self.close(),
             VK_ESCAPE => {
                 let _ = unsafe { SetWindowTextW(self.edit, None) };
@@ -626,13 +651,44 @@ impl Picker {
     }
 
     fn confirm(&self) {
-        let Some(device) = self.list.borrow().current().cloned() else {
-            return;
+        let list = self.list.borrow();
+        let (device, view) = match list.current() {
+            Some(Row::App(n)) => (None, Some(*n)),
+            Some(Row::Device(n)) => (Some(list.devices[*n].clone()), None),
+            Some(Row::Default) => (None, None),
+            _ => return,
         };
-        self.close();
-        if sound::switch(&device.id).is_err() {
-            say(&format!("Could not switch to {}. Check that it is still connected, then try again.", device.name));
+        let app = list.app().cloned();
+        drop(list);
+        if view.is_some() {
+            self.pick(view);
+        } else if let Some(app) = app {
+            let result = self.sound.borrow().assign(&app, device.as_ref().map(|d| d.id.as_str()));
+            if result.is_ok() {
+                return self.close();
+            }
+            let problem = format!("Could not switch to {}.", device.map_or("Default".into(), |d| d.name));
+            self.speak(&problem);
+            self.problem.replace(Some(problem));
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        } else if let Some(device) = device {
+            self.close();
+            if sound::switch(&device.id).is_err() {
+                say(&format!("Could not switch to {}. Check that it is still connected, then try again.", device.name));
+            }
         }
+    }
+
+    /// Goes to the speakers for an app, or with none back to the first view.
+    fn pick(&self, app: Option<usize>) {
+        self.problem.take();
+        self.list.borrow_mut().pick(app);
+        let _ = unsafe { SetWindowTextW(self.edit, None) };
+        self.redraw_search();
+        self.fill();
+        let view = self.list.borrow().app().map(|app| format!("Speaker for {}. ", app.name)).unwrap_or_default();
+        let chosen = self.list.borrow().chosen.unwrap_or(0);
+        self.speak(&format!("{view}{}", self.label(chosen)));
     }
 
     fn draw_row(&self, item: &DRAWITEMSTRUCT) {
@@ -641,33 +697,41 @@ impl Picker {
         let paint = &self.paint;
         let width = (item.rcItem.right - item.rcItem.left) as f32 * 96.0 / self.dpi as f32;
         paint.draw(item.hDC, &item.rcItem, || {
-            let device = match row {
-                Row::Heading(side) => {
-                    paint.text(side.title(), &paint.bold, paint.soft(), 10.0, 0.0, width - 20.0, HEADING, false);
+            let (icon, name) = match row {
+                Row::Heading(text) => {
+                    paint.text(text, &paint.bold, paint.soft(), 10.0, 0.0, width - 20.0, HEADING, false);
                     return;
                 }
                 Row::Message(text) => {
                     paint.text(text, &paint.detail, paint.soft(), 10.0, 0.0, width - 20.0, ROW, false);
                     return;
                 }
-                Row::Device(n) => &list.devices[*n],
+                Row::Device(n) => (list.devices[*n].icon(), list.devices[*n].name.as_str()),
+                Row::App(n) => (solar::WINDOW, list.apps[*n].name.as_str()),
+                Row::Default => (solar::SPEAKER, "Default"),
             };
             if list.chosen == Some(item.itemID as usize) {
                 paint.fill(0.0, 0.0, width, ROW, 8.0, paint.veil(0.07, 0.1));
             }
             paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
-            paint.icon(device.icon(), 15.5, 12.5, 15.0, paint.front());
+            paint.icon(icon, 15.5, 12.5, 15.0, paint.front());
             let mut right = width - 10.0;
-            if let Some(level) = device.level() {
+            if let Row::Device(n) = row
+                && let Some(level) = list.devices[*n].level()
+            {
                 let text = paint.text(&level, &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true);
                 paint.icon(solar::VOLUME, right - text - 20.0, 12.5, 15.0, paint.soft());
                 // one width, so the numbers line up from row to row
                 right -= 60.0 + 12.0;
             }
-            if device.current {
+            if list.in_use(item.itemID as usize) {
                 right -= paint.text("In use", &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true) + 12.0;
             }
-            paint.text(&device.name, &paint.name, paint.front(), 46.0, 0.0, right - 46.0, ROW, false);
+            if let Row::App(n) = row {
+                let room = width * 0.4;
+                right -= paint.text(list.speaker(&list.apps[*n]), &paint.detail, paint.soft(), right - room, 0.0, room, ROW, true) + 12.0;
+            }
+            paint.text(name, &paint.name, paint.front(), 46.0, 0.0, right - 46.0, ROW, false);
         });
     }
 
@@ -687,16 +751,22 @@ impl Picker {
                 paint.fill(0.0, top, width, BAR, 0.0, paint.veil(0.06, 0.08));
                 paint.fill(0.0, top, width, 1.0, 0.0, line);
                 paint.icon(solar::SPEAKER, 18.0, top + 12.5, 15.0, paint.soft());
-                let hint = if self.hotkey { "Ctrl + Alt + O opens this" } else { "Sound" };
-                paint.text(hint, &paint.small, paint.soft(), 41.0, top, 240.0, BAR, false);
-                if let Some(device) = self.list.borrow().current() {
+                let mut left = width;
+                if let Some(action) = self.list.borrow().action() {
                     let key = width - 32.0;
                     paint.fill(key, top + 10.0, 22.0, 20.0, 5.0, paint.veil(0.06, 0.08));
                     paint.icon(RETURN, key + 5.0, top + 14.0, 12.0, paint.front());
-                    let action = if device.side == Side::Output { "Use for Output" } else { "Use for Input" };
-                    let text = paint.text(action, &paint.bold, paint.front(), key - 208.0, top, 200.0, BAR, true);
-                    self.action_left.set(key - 8.0 - text);
+                    let text = paint.text(&action, &paint.bold, paint.front(), key - 248.0, top, 240.0, BAR, true);
+                    left = key - 8.0 - text;
                 }
+                self.action_left.set(left);
+                let problem = self.problem.borrow();
+                let (hint, with) = match &*problem {
+                    Some(problem) => (problem.as_str(), paint.front()),
+                    None if self.hotkey => ("Ctrl + Alt + O opens this", paint.soft()),
+                    None => ("Sound", paint.soft()),
+                };
+                paint.text(hint, &paint.small, with, 41.0, top, left - 41.0 - 16.0, BAR, false);
                 if self.edged {
                     paint.fill(0.0, 0.0, width, 1.0, 0.0, line);
                     paint.fill(0.0, height - 1.0, width, 1.0, 0.0, line);
@@ -953,7 +1023,7 @@ impl Paint {
         }
     }
 
-    /// Returns how wide the text came out.
+    /// Returns how wide the text came out, which is never more than the width given.
     #[allow(clippy::too_many_arguments)]
     fn text(&self, text: &str, format: &IDWriteTextFormat, with: Colour, x: f32, y: f32, width: f32, height: f32, trailing: bool) -> f32 {
         let text: Vec<u16> = text.encode_utf16().collect();
@@ -969,7 +1039,7 @@ impl Paint {
             self.target.DrawTextLayout(at(x, y).point, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let _ = layout.GetMetrics(&mut size);
         }
-        size.width
+        size.width.min(width.max(0.0))
     }
 
     /// An icon's lines on a 24 by 24 grid, the second one paler.
