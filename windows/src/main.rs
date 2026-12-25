@@ -5,6 +5,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(windows)]
+mod icon;
 #[cfg(all(test, windows, not(feature = "demo")))]
 mod player;
 #[cfg(windows)]
@@ -123,6 +125,63 @@ struct App {
     name: String,
     /// The device chosen for it alone; none follows the computer's default.
     output: Option<String>,
+    /// Its file or package as Windows writes it, to read its icon from.
+    place: String,
+    store: bool,
+    icon: Option<Icon>,
+}
+
+/// Mixes the colours of a picture with their transparency, as Direct2D wants them.
+fn mix(pixels: &mut [u32]) {
+    for pixel in pixels {
+        let solid = *pixel >> 24;
+        let part = |shift: u32| ((*pixel >> shift & 255) * solid / 255) << shift;
+        *pixel = solid << 24 | part(16) | part(8) | part(0);
+    }
+}
+
+/// Whether that can have been done already: a mixed colour is never above its transparency.
+fn is_mixed(pixels: &[u32]) -> bool {
+    pixels.iter().all(|pixel| [16, 8, 0].iter().all(|shift| pixel >> shift & 255 <= pixel >> 24))
+}
+
+/// A square picture in the very size it is drawn, its colours mixed with their transparency.
+#[derive(Clone, PartialEq)]
+struct Icon {
+    side: usize,
+    pixels: Vec<u32>,
+}
+
+impl std::fmt::Debug for Icon {
+    fn fmt(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(to, "Icon of {}", self.side)
+    }
+}
+
+impl Icon {
+    /// Every new pixel is the average of the part of the picture it covers. None if nothing shows.
+    fn new(pixels: &[u32], from: usize, side: usize) -> Option<Icon> {
+        let step = from as f32 / side as f32;
+        // the old pixels under a new one, and how much of each
+        let under = |n: usize| {
+            let (start, end) = (n as f32 * step, (n + 1) as f32 * step);
+            (start as usize..(end.ceil() as usize).min(from)).map(move |at| (at, end.min(at as f32 + 1.0) - start.max(at as f32)))
+        };
+        let mut small = Vec::with_capacity(side * side);
+        for y in 0..side {
+            for x in 0..side {
+                let mut sums = [0.0f32; 4];
+                for (row, high) in under(y) {
+                    for (column, wide) in under(x) {
+                        let bytes = pixels[row * from + column].to_le_bytes();
+                        sums.iter_mut().zip(bytes).for_each(|(sum, byte)| *sum += byte as f32 * high * wide);
+                    }
+                }
+                small.push(u32::from_le_bytes(sums.map(|sum| (sum / (step * step)).round() as u8)));
+            }
+        }
+        small.iter().any(|pixel| pixel >> 24 != 0).then_some(Icon { side, pixels: small })
+    }
 }
 
 /// How Windows writes a device's id where it keeps the choice for an app.
@@ -347,7 +406,7 @@ mod tests {
     }
 
     fn app(name: &str, output: Option<&str>) -> App {
-        App { key: name.to_lowercase(), name: name.into(), output: output.map(Into::into) }
+        App { key: name.to_lowercase(), name: name.into(), output: output.map(Into::into), place: String::new(), store: false, icon: None }
     }
 
     fn with_apps() -> List {
@@ -439,6 +498,29 @@ mod tests {
         assert!(list.current().is_none());
         list.change(|l| l.apps = with_apps().apps);
         assert_eq!((list.search.as_str(), list.rows.len(), chosen(&list)), ("chrome", 2, "chrome"));
+    }
+
+    #[test]
+    fn shrinks_an_icon_evenly() {
+        let (red, half, none) = (0xfefe_0000, 0x7f7f_0000, 0);
+        let same = Icon::new(&[red, none, none, red], 2, 2).unwrap();
+        assert_eq!(same.pixels, [red, none, none, red]);
+        assert_eq!(Icon::new(&[red, none, none, red], 2, 1).unwrap().pixels, [half]);
+        // the middle one of three covers half of each of its neighbours in four
+        let wide: Vec<u32> = (0..16).map(|n| if n % 4 < 2 { red } else { none }).collect();
+        assert_eq!(Icon::new(&wide, 4, 3).unwrap().pixels[..3], [red, half, none]);
+        let plain = Icon::new(&[red; 48 * 48], 48, 30).unwrap();
+        assert!(plain.pixels.len() == 900 && plain.pixels.iter().all(|pixel| *pixel == red));
+        assert_eq!(Icon::new(&[none; 4], 2, 1), None);
+    }
+
+    #[test]
+    fn mixes_colours_with_their_transparency() {
+        let mut pixels = [0xff10_2030, 0x80ff_ff00, 0x00ff_ffff];
+        assert!(!is_mixed(&pixels));
+        mix(&mut pixels);
+        assert_eq!(pixels, [0xff10_2030, 0x8080_8000, 0]);
+        assert!(is_mixed(&pixels));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! The sound devices and playing apps Windows knows, and switching between devices.
 #[cfg(feature = "demo")]
-pub use demo::{Sound, apps, assign, output, switch};
+pub use demo::{Sound, apps, assign, icon, output, switch};
 #[cfg(not(feature = "demo"))]
-pub use real::{Sound, apps, assign, output, switch};
+pub use real::{Sound, apps, assign, icon, output, switch};
 
 #[cfg(not(feature = "demo"))]
 mod real {
-    use crate::{App, Device, Side, file_name, pack, session_file, shared_name, unpack};
+    use crate::{App, Device, Icon, Side, file_name, pack, session_file, shared_name, unpack};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Foundation::{E_ACCESSDENIED, E_NOTIMPL, ERROR_NOT_FOUND, ERROR_SUCCESS, HANDLE, S_OK, STILL_ACTIVE},
@@ -18,7 +19,7 @@ mod real {
             Threading::*,
             WinRT::RoGetActivationFactory,
         },
-        UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY},
+        UI::Shell::{IShellItem, PathIsNetworkPathW, SIGDN_NORMALDISPLAY},
     };
     use windows::core::{BSTR, GUID, HRESULT, HSTRING, IInspectable, IUnknown, IUnknown_Vtbl, Interface, Owned, PCWSTR, PWSTR, Result, w};
 
@@ -152,13 +153,15 @@ mod real {
     /// Every app with a sound session, by name. That includes quiet ones, as in Windows' own
     /// mixer: a game between two sounds or paused music should not drop out of the list.
     /// Reading their names can take a while, so this is not for the thread with the window.
-    pub fn apps() -> Vec<App> {
+    /// It stops early once nobody waits for them any more. Their icons come later, from `icon`.
+    pub fn apps(closed: &AtomicBool) -> Vec<App> {
         let Some(policy) = policy() else { return Vec::new() };
         let mut apps: Vec<(App, Program, Vec<String>)> = Vec::new();
         for (process, program, name) in programs() {
             let key = program.key();
             let place = apps.iter().position(|(app, ..)| app.key == key).unwrap_or_else(|| {
-                apps.push((App { key, name: String::new(), output: None }, program, Vec::new()));
+                let app = App { key, name: String::new(), output: None, place: program.place.clone(), store: program.store, icon: None };
+                apps.push((app, program, Vec::new()));
                 apps.len() - 1
             });
             let (app, _, names) = &mut apps[place];
@@ -169,9 +172,14 @@ mod real {
             let name = shared_name(&names).map_or_else(|| program.name(), str::to_owned);
             App { name, ..app }
         };
-        let mut apps: Vec<App> = apps.into_iter().map(named).collect();
+        let mut apps: Vec<App> = apps.into_iter().take_while(|_| !closed.load(Ordering::Relaxed)).map(named).collect();
         apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.key.clone()));
         apps
+    }
+
+    /// An app's own icon, that many pixels wide. Its file can be slow, so not for the window's thread.
+    pub fn icon(app: &App, side: usize) -> Option<Icon> {
+        if app.store { crate::icon::of_store(&app.place, side) } else { crate::icon::of_file(&app.place, side) }
     }
 
     /// The output Windows keeps for the program of a process.
@@ -290,14 +298,14 @@ mod real {
 
         fn name(&self) -> String {
             if !self.store {
-                return description(&self.place).unwrap_or_else(|| file_name(&self.place).into());
+                // a share that has gone away would hold up the names of all the others
+                let away = unsafe { PathIsNetworkPathW(&HSTRING::from(&self.place)) }.as_bool();
+                let own = if away { None } else { description(&self.place) };
+                return own.unwrap_or_else(|| file_name(&self.place).into());
             }
-            // an app from the Store has its name there and not in its file
             unsafe {
-                let item: Result<IShellItem> =
-                    SHCreateItemFromParsingName(&HSTRING::from(format!("shell:AppsFolder\\{}", self.place)), None);
-                let name = item.and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY)).map(|name| take(name));
-                name.unwrap_or_else(|_| self.place.split('_').next().unwrap_or_default().into())
+                let name = crate::icon::in_store::<IShellItem>(&self.place).and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY));
+                name.map_or_else(|_| self.place.split('_').next().unwrap_or_default().into(), |name| take(name))
             }
         }
     }
@@ -513,7 +521,7 @@ mod real {
         /// The rows of the programs that play here.
         fn player_apps() -> Vec<App> {
             let this = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
-            apps().into_iter().filter(|app| app.key == this || app.key.ends_with("\\powershell.exe")).collect()
+            apps(&AtomicBool::new(false)).into_iter().filter(|app| app.key == this || app.key.ends_with("\\powershell.exe")).collect()
         }
 
         #[test]
@@ -532,7 +540,9 @@ mod real {
         fn read_on_a_thread() {
             let read = || unsafe {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
-                assert!(!apps().is_empty());
+                let apps = apps(&AtomicBool::new(false));
+                assert!(!apps.is_empty());
+                apps.iter().for_each(|app| drop(icon(app, 24)));
                 CoUninitialize();
             };
             std::thread::spawn(read).join().unwrap();
@@ -605,11 +615,13 @@ mod real {
 
 /// Made-up devices and apps. Switching only moves "in use" or the app's speaker. With
 /// AUDIO_SWITCH_DEMO=awkward there are many apps with long names, and none can be set, except
-/// Chrome, which is only partly set; with AUDIO_SWITCH_DEMO=slow it takes three seconds to find the apps.
+/// Chrome, which is only partly set; with AUDIO_SWITCH_DEMO=slow it takes three seconds to find the
+/// apps, and with AUDIO_SWITCH_DEMO=slow-icons to read their icons.
 #[cfg(feature = "demo")]
 mod demo {
-    use crate::{App, Device, Side};
+    use crate::{App, Device, Icon, Side, icon};
     use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
     use std::sync::{LazyLock, Mutex, PoisonError};
     use windows::Win32::Foundation::E_FAIL;
     use windows::core::Result;
@@ -622,7 +634,14 @@ mod demo {
     }
 
     fn made_up_apps() -> Vec<App> {
-        let app = |name: &str, output: Option<&str>| App { key: name.into(), name: name.into(), output: output.map(Into::into) };
+        let app = |name: &str, output: Option<&str>| App {
+            key: name.into(),
+            name: name.into(),
+            output: output.map(Into::into),
+            place: String::new(),
+            store: false,
+            icon: None,
+        };
         let mut apps = vec![app("Chrome", None), app("Racing Game", Some("0")), app("Spotify", Some("1"))];
         if is("awkward") {
             apps.extend((1..=12).map(|n| app(&format!("The Extraordinarily Long Name of Video Meeting Program Number {n}"), Some("2"))));
@@ -660,11 +679,26 @@ mod demo {
         }
     }
 
-    pub fn apps() -> Vec<App> {
+    pub fn apps(_closed: &AtomicBool) -> Vec<App> {
         if is("slow") {
             std::thread::sleep(std::time::Duration::from_secs(3));
         }
         APPS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Real ones for the pictures: from a file, and in the awkward list the way of a Store app.
+    pub fn icon(app: &App, side: usize) -> Option<Icon> {
+        if app.key == "Chrome" {
+            if is("slow-icons") {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            let folder = std::env::var("ProgramFiles").unwrap_or_default();
+            icon::of_file(&format!("{folder}\\Google\\Chrome\\Application\\chrome.exe"), side)
+        } else if app.key.ends_with(" 12") {
+            icon::of_store("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", side)
+        } else {
+            None
+        }
     }
 
     pub fn assign(app: &App, output: Option<&str>) -> Result<()> {

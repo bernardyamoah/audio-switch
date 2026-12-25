@@ -19,7 +19,7 @@ It makes no network requests and keeps no log. The only thing it can save is the
 
 ## One app on its own speaker
 
-Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to.
+Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to. An app without an icon of its own shows a small window.
 
 1. Choose the app and press Return.
 2. Choose a speaker and press Return. Default makes the app follow the computer again.

@@ -1,10 +1,11 @@
 //! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
 use crate::sound::{self, Sound};
-use crate::{List, RETURN, Row, Segment, Side, segments, solar};
+use crate::{Icon, List, RETURN, Row, Segment, Side, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::Win32::{
     Foundation::*,
@@ -21,12 +22,15 @@ const ROW: f32 = 40.0;
 const HEADING: f32 = 30.0;
 const EDGE: f32 = 8.0;
 const BAR: f32 = 40.0;
+/// An app's own icon. At twice the size that is 48, which most icons have.
+const ICON: f32 = 24.0;
 
 const TRAY_CLASS: PCWSTR = w!("AudioSwitchTray");
 const PICKER_CLASS: PCWSTR = w!("AudioSwitchPicker");
 const TRAY: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const APPS: u32 = WM_APP + 3;
+const ICONS: u32 = WM_APP + 4;
 /// Return on the tray icon; the windows crate only has the click.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EDIT: usize = 1;
@@ -43,14 +47,17 @@ struct App {
     light: Cell<bool>,
     /// Whether the apps are being read.
     reading: Cell<bool>,
-    /// Whether a window opened while an earlier one's apps were still being read.
-    again: Cell<bool>,
+    /// Whether their icons are.
+    reading_icons: Cell<bool>,
     /// How many there were last time.
     apps: Cell<usize>,
 }
 
-/// The apps that were read, on their way to the window.
-static FOUND: Mutex<Option<Vec<crate::App>>> = Mutex::new(None);
+/// What was read, on its way to the window it is for. That is known by its `closed`.
+type Found<T> = Mutex<Option<(Arc<AtomicBool>, T)>>;
+static FOUND: Found<Vec<crate::App>> = Mutex::new(None);
+/// Each with the key of its app.
+static FOUND_ICONS: Found<Vec<(String, Icon)>> = Mutex::new(None);
 
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
@@ -123,7 +130,7 @@ fn start() -> Result<&'static App> {
             icon: Cell::new(tray_icon(light)),
             light: Cell::new(light),
             reading: Cell::new(false),
-            again: Cell::new(false),
+            reading_icons: Cell::new(false),
             apps: Cell::new(0),
         }));
         APP.set(Some(app));
@@ -168,26 +175,50 @@ impl App {
         }
     }
 
-    /// Reads the apps on a thread that ends with it, because a slow disk can hold up their names.
-    /// One at a time, so that stuck ones cannot pile up.
-    fn read_apps(&self) {
-        if self.reading.replace(true) {
-            self.again.set(true);
-            return;
-        }
-        let window = self.window.0 as isize;
-        let read = move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-            let apps = sound::apps();
-            CoUninitialize();
-            if let Ok(mut found) = FOUND.lock() {
-                *found = Some(apps);
-            }
-            let _ = PostMessageW(Some(HWND(window as _)), APPS, WPARAM(0), LPARAM(0));
-        };
-        if std::thread::Builder::new().spawn(read).is_err() {
+    /// Reads the apps for a window. If a read for an earlier window still runs, its end starts this
+    /// one, so that stuck ones cannot pile up.
+    fn read_apps(&self, picker: &Picker) {
+        if !self.reading.replace(true) && !self.read(&FOUND, APPS, &picker.closed, sound::apps) {
             self.reading.set(false);
         }
+    }
+
+    /// Reads the icons in the same way, but apart: one file on a slow disk holds up only them.
+    fn read_icons(&self, picker: &Picker) {
+        let apps = picker.list.borrow().apps.clone();
+        if apps.is_empty() || self.reading_icons.replace(true) {
+            return;
+        }
+        let side = pixels(ICON, picker.dpi) as usize;
+        let read = move |closed: &AtomicBool| {
+            let open = apps.iter().take_while(|_| !closed.load(Ordering::Relaxed));
+            open.filter_map(|app| Some((app.key.clone(), sound::icon(app, side)?))).collect()
+        };
+        if !self.read(&FOUND_ICONS, ICONS, &picker.closed, read) {
+            self.reading_icons.set(false);
+        }
+    }
+
+    /// Runs on a thread that ends with it, because a slow disk can hold it up, and tells the tray
+    /// window. False if there can be no thread.
+    fn read<T: Send + 'static>(
+        &self,
+        found: &'static Found<T>,
+        message: u32,
+        closed: &Arc<AtomicBool>,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> bool {
+        let (window, closed) = (self.window.0 as isize, closed.clone());
+        let run = move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let result = work(&closed);
+            CoUninitialize();
+            if let Ok(mut found) = found.lock() {
+                *found = Some((closed, result));
+            }
+            let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
+        };
+        std::thread::Builder::new().spawn(run).is_ok()
     }
 
     fn menu(&self, x: i32, y: i32) {
@@ -279,17 +310,28 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
         OPEN | WM_HOTKEY => open(app),
         APPS => {
             let found = FOUND.lock().ok().and_then(|mut found| found.take());
-            if let Some(apps) = found {
+            if let Some((closed, apps)) = found {
                 app.reading.set(false);
-                app.apps.set(apps.len());
-                let again = app.again.take();
-                if let Some(picker) = picker() {
-                    // these were read for a window that has closed, and can be out of date
-                    if again {
-                        app.read_apps();
-                    } else {
+                match picker() {
+                    Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => {
+                        app.apps.set(apps.len());
                         picker.show_apps(apps);
+                        app.read_icons(&picker);
                     }
+                    // these were for a window that has closed, and can be out of date
+                    Some(picker) => app.read_apps(&picker),
+                    None => {}
+                }
+            }
+        }
+        ICONS => {
+            let found = FOUND_ICONS.lock().ok().and_then(|mut found| found.take());
+            if let Some((closed, icons)) = found {
+                app.reading_icons.set(false);
+                match picker() {
+                    Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => picker.show_icons(icons),
+                    Some(picker) => app.read_icons(&picker),
+                    None => {}
                 }
             }
         }
@@ -354,6 +396,8 @@ struct Picker {
     /// When the view last changed, and when the apps came in.
     turned: Cell<Option<Instant>>,
     grown: Cell<Option<Instant>>,
+    /// Tells the threads that read for this window to stop.
+    closed: Arc<AtomicBool>,
 }
 
 impl Picker {
@@ -470,6 +514,7 @@ impl Picker {
                 problem: RefCell::new(None),
                 turned: Cell::new(None),
                 grown: Cell::new(None),
+                closed: Arc::default(),
             });
             PICKER.set(Some(picker.clone()));
 
@@ -494,7 +539,7 @@ impl Picker {
             let _ = SetForegroundWindow(window);
             picker.announce();
             // once for each window: an app started later takes the focus, which closes this one
-            app.read_apps();
+            app.read_apps(&picker);
             Ok(())
         }
     }
@@ -540,6 +585,16 @@ impl Picker {
         if self.list.borrow().chosen != chosen {
             self.announce();
         }
+    }
+
+    /// Only paints again: no row changes its text or its place.
+    fn show_icons(&self, icons: Vec<(String, Icon)>) {
+        let mut list = self.list.borrow_mut();
+        for (key, icon) in icons {
+            list.apps.iter_mut().filter(|app| app.key == key).for_each(|app| app.icon = Some(icon.clone()));
+        }
+        drop(list);
+        let _ = unsafe { InvalidateRect(Some(self.rows), None, false) };
     }
 
     /// Whether a click may have been meant for what was there a moment ago, such as the second
@@ -836,8 +891,11 @@ impl Picker {
             if list.chosen == Some(item.itemID as usize) {
                 paint.fill(0.0, 0.0, width, ROW, 8.0, paint.veil(0.07, 0.1));
             }
-            paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
-            paint.icon(icon, 15.5, 12.5, 15.0, paint.front());
+            let own = if let Row::App(n) = row { list.apps[*n].icon.as_ref() } else { None };
+            if !own.is_some_and(|own| paint.picture(own, 23.0, 20.0)) {
+                paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
+                paint.icon(icon, 15.5, 12.5, 15.0, paint.front());
+            }
             let mut right = width - 10.0;
             if let Row::Device(n) = row
                 && let Some(level) = list.devices[*n].level()
@@ -975,6 +1033,7 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         // the names have to go while the controls still exist
         WM_DESTROY => {
+            picker.closed.store(true, Ordering::Relaxed);
             for control in [picker.edit, picker.rows] {
                 if let Some(names) = &picker.names {
                     let _ = unsafe { names.ClearHwndProps(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, &NAME) };
@@ -1178,6 +1237,30 @@ impl Paint {
             let _ = layout.GetMetrics(&mut size);
         }
         size.width.min(width.max(0.0))
+    }
+
+    /// Draws a program's icon around a point, pixel for pixel so it stays sharp. The bitmap is made
+    /// anew each time: it is tiny, and so there is none to lose with the target or to keep.
+    fn picture(&self, icon: &Icon, x: f32, y: f32) -> bool {
+        unsafe {
+            let (mut dpi, mut same) = (96.0, 96.0);
+            self.target.GetDpi(&mut dpi, &mut same);
+            let side = icon.side as u32;
+            let about = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+            };
+            let pixels = icon.pixels.as_ptr() as _;
+            let Ok(bitmap) = self.target.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(pixels), side * 4, &about) else {
+                return false;
+            };
+            let start = |middle: f32| (middle * dpi / 96.0 - side as f32 / 2.0).round() * 96.0 / dpi;
+            let (left, top, length) = (start(x), start(y), side as f32 * 96.0 / dpi);
+            let place = D2D_RECT_F { left, top, right: left + length, bottom: top + length };
+            self.target.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            true
+        }
     }
 
     /// An icon's lines on a 24 by 24 grid, the second one paler.

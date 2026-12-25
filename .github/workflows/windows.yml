@@ -388,6 +388,52 @@ jobs:
           Close-Picker $window
           Stop-App
 
+          # icons that take three seconds to read come into the rows that are there, and change nothing else
+          $env:AUDIO_SWITCH_DEMO = "slow-icons"
+          $app = Start-Hidden
+          function Get-Place {
+              $rect = New-Object Win+Rect
+              [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+              $list = [Win]::Find($window, "ListBox")
+              "$($rect.Left) $($rect.Top) $($rect.Right) $($rect.Bottom), row $([Win]::Chosen($list)) of $([Win]::Rows($list) -join ' | ')"
+          }
+          $window = Open-Picker
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          Send-Key $window "Down"
+          Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
+          $place = Get-Place
+          Save-Picture $window "icons-before"
+          if ($clock.ElapsedMilliseconds -gt 2000) { throw "Too slow to see the rows without icons" }
+          Start-Sleep -Milliseconds (4500 - $clock.ElapsedMilliseconds)
+          Save-Picture $window "icons-after"
+          if ((Get-Place) -ne $place) { throw "The icons changed more than the rows' pictures: $place, then $(Get-Place)" }
+          $before = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-before.png"
+          $after = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-after.png"
+          $came = 0
+          # inside the list, below the search field with its blinking caret; the pictures have a margin of 20
+          for ($y = 80; $y -lt $before.Height - 24; $y += 2) {
+              for ($x = 24; $x -lt $before.Width - 24; $x += 2) {
+                  if ($before.GetPixel($x, $y) -ne $after.GetPixel($x, $y)) {
+                      if ($x -lt 36 -or $x -gt 66) { throw "Something beside the icons changed, at $x, $y" }
+                      $came++
+                  }
+              }
+          }
+          $before.Dispose()
+          $after.Dispose()
+          if ($came -eq 0) { throw "No icon came" }
+          Close-Picker $window
+          # nor may they close or reset the speakers of an app
+          $window = Open-Picker
+          Show-Speakers $window "chrome"
+          Send-Key $window "Down"
+          Assert-Rows $window "Chrome" "Studio Headphones, Output, volume 35%"
+          $place = Get-Place
+          Start-Sleep -Milliseconds 4000
+          if ((Get-Place) -ne $place) { throw "The icons changed the speakers: $place, then $(Get-Place)" }
+          Close-Picker $window
+          Stop-App
+
           # many apps, names too long to fit, and a choice Windows refuses
           $env:AUDIO_SWITCH_DEMO = "awkward"
           $app = Start-Hidden
