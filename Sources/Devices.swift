@@ -65,14 +65,23 @@ extension Device {
         if hasVolume { (volume, isMuted) = (mainVolume(audio), number(audio, kAudioDevicePropertyMute, side.scope) == 1) }
     }
 
-    /// Calls back on the main queue each time the volume or mute changes, until the program ends.
-    func onVolumeChange(_ changed: @escaping @MainActor () -> Void) {
+    /// Starts or stops telling `volumeChanged` when this device's volume or mute changes.
+    func followVolume(_ on: Bool) {
         guard hasVolume else { return }
         for selector in [kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyMute] {
             var at = address(selector, side.scope)
-            AudioObjectAddPropertyListenerBlock(audio, &at, .main) { _, _ in MainActor.assumeIsolated(changed) }
+            _ = on ? AudioObjectAddPropertyListener(audio, &at, listener, nil) : AudioObjectRemovePropertyListener(audio, &at, listener, nil)
         }
     }
+}
+
+/// Set while the window is open.
+@MainActor var volumeChanged: ((AudioDeviceID) -> Void)?
+
+// a plain function, because a Swift closure given to the block version is never really removed
+private let listener: AudioObjectPropertyListenerProc = { audio, _, _, _ in
+    DispatchQueue.main.async { volumeChanged?(audio) }
+    return noErr
 }
 
 /// Every device on one side, by name, with virtual ones such as BlackHole last.
@@ -105,20 +114,26 @@ func likely(_ devices: [Device]) -> Device? {
 }
 
 func use(_ device: Device) -> Bool {
+    // setting one that has just been unplugged does nothing, yet reports success
+    guard number(device.audio, kAudioDevicePropertyDeviceIsAlive) == 1 else { return false }
     var audio = device.audio, at = address(device.side.selector)
     return AudioObjectSetPropertyData(system, &at, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &audio) == noErr
 }
 
-/// Battery percentages by Bluetooth address, for connected devices that report one. Takes about a third of a second.
-func batteries() async -> [String: Int] {
-    await Task.detached {
-        let profiler = Process(), out = Pipe()
-        profiler.executableURL = URL(filePath: "/usr/sbin/system_profiler")
-        profiler.arguments = ["SPBluetoothDataType", "-json"]
-        profiler.standardOutput = out
-        guard (try? profiler.run()) != nil else { return [:] }
-        return batteries(in: out.fileHandleForReading.readDataToEndOfFile())
-    }.value
+/// Finds battery percentages by Bluetooth address, for connected devices that report one. Takes about a third of a second.
+/// Ending the returned program early gives none.
+func batteries(from tool: String = "/usr/sbin/system_profiler", _ arguments: [String] = ["SPBluetoothDataType", "-json", "-timeout", "5"], then done: @escaping @MainActor ([String: Int]) -> Void) -> Process? {
+    let program = Process(), out = Pipe()
+    program.executableURL = URL(filePath: tool)
+    program.arguments = arguments
+    program.standardOutput = out
+    guard (try? program.run()) != nil else { return nil }
+    let report = out.fileHandleForReading
+    DispatchQueue.global().async {
+        let found = batteries(in: report.readDataToEndOfFile())
+        DispatchQueue.main.async { done(found) }
+    }
+    return program
 }
 
 func batteries(in report: Data) -> [String: Int] {

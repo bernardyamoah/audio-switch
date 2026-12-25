@@ -4,7 +4,7 @@ A small window to pick the sound output or microphone, opened with Ctrl + Alt + 
 
 ## Run
 
-Start `audio-switch.exe`. The window opens, and a speaker icon appears next to the clock. Windows may hide new icons behind the small arrow there.
+Download `Audio-Switch-Windows.zip` from the [latest release](https://github.com/bernardyamoah/audio-switch/releases/latest), take `Audio Switch.exe` out of it and start it. The window opens, and a speaker icon appears next to the clock. Windows may hide new icons behind the small arrow there.
 
 Windows may warn you the first time, because the file is not signed. Choose More info, then Run anyway, only if you got it from this repo or built it yourself.
 

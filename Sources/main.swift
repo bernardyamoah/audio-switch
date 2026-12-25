@@ -1,16 +1,8 @@
 import AppKit
 
-// Opens a window to pick the Mac's sound output or input: audio-switch output|input|list|check
+// Audio Switch.app. For the build and for debugging, its program also takes: check|list
 
-func notify(_ title: String, _ text: String) {
-    let script = Process()
-    script.executableURL = URL(filePath: "/usr/bin/osascript")
-    script.arguments = ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", title, text]
-    guard (try? script.run()) != nil else { return }
-    script.waitUntilExit()
-}
-
-func check() {
+@MainActor func check() {
     func device(_ audio: UInt32, _ kind: Device.Kind = .other, current: Bool = false) -> Device {
         Device(side: .output, audio: audio, name: "\(audio)", kind: kind, isCurrent: current)
     }
@@ -20,6 +12,36 @@ func check() {
     precondition(likely([device(1, current: true)])?.audio == 1 && likely([device(3, .virtual)])?.audio == 3 && likely([]) == nil)
     let report = #"{"SPBluetoothDataType":[{"device_connected":[{"A":{"device_address":"aa:bb:cc:dd:ee:ff","device_batteryLevelMain":"80%"}},{"B":{"device_address":"11:22:33:44:55:66","device_batteryLevelLeft":"70 %","device_batteryLevelRight":"65 %","device_batteryLevelCase":"10 %"}},{"C":{"device_address":"0"}}],"device_not_connected":[{"D":{"device_address":"9","device_batteryLevelMain":"5%"}}]}]}"#
     precondition(batteries(in: Data(report.utf8)) == ["AA:BB:CC:DD:EE:FF": 80, "11:22:33:44:55:66": 65] && batteries(in: Data()).isEmpty)
+
+    // a stuck battery reader ends when told to
+    var found: [String: Int]?
+    let stuck = batteries(from: "/bin/sleep", ["60"]) { found = $0 }
+    stuck?.terminate()
+    let soon = Date(timeIntervalSinceNow: 5)
+    while found == nil, soon > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    precondition(stuck != nil && found == [:])
+
+    // opening and closing many times leaves nothing behind; the window is built but never put on the screen
+    _ = NSApplication.shared
+    let app = AppDelegate()
+    for all in Array(repeating: Side.allCases.flatMap(devices), count: 5) + [[]] {
+        weak var panel: Panel?
+        weak var picker: Picker?
+        autoreleasepool {
+            app.build(all)
+            (panel, picker) = (app.panel, app.panel?.picker)
+            precondition(panel != nil && picker?.shown == all && volumeChanged != nil)
+            panel?.contentView?.layoutSubtreeIfNeeded()
+            // a device that is gone: the window stays open and says so
+            picker?.choose(device(.max))
+            precondition(app.panel === panel && picker?.problem != nil)
+            app.hide()
+            precondition(app.panel == nil && volumeChanged == nil)
+        }
+        let limit = Date(timeIntervalSinceNow: 5)
+        while panel != nil || picker != nil, limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        precondition(panel == nil && picker == nil)
+    }
     print("ok")
 }
 
@@ -28,27 +50,9 @@ if command == "check" {
     check()
 } else if command == "list" {
     for device in Side.allCases.flatMap(devices) { print(device.side.rawValue, device.isCurrent ? "*" : " ", device.name) }
-} else if let start = Side(rawValue: command) {
-    let all = Side.allCases.flatMap(devices)
-    guard !all.isEmpty else {
-        notify("Sound", "No sound device was found.")
-        exit(1)
-    }
-    NSApplication.shared.setActivationPolicy(.accessory)
-    var panel: Panel?
-    let picker = Picker(all, start: start) { device in
-        // closing first would end the program before the switch
-        let worked = use(device)
-        panel?.delegate = nil
-        panel?.orderOut(nil)
-        if !worked { notify("Sound \(device.side.rawValue)", "Could not switch to \(device.name).") }
-        exit(worked ? 0 : 1)
-    }
-    panel = Panel(picker) { exit(0) }
-    panel?.makeKeyAndOrderFront(nil)
-    if all.contains(where: { $0.kind == .bluetooth }) { Task { picker.batteries = await batteries() } }
-    NSApp.run()
 } else {
-    print("usage: audio-switch output|input|list|check")
-    exit(2)
+    let delegate = AppDelegate()
+    NSApplication.shared.delegate = delegate
+    NSApp.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { NSApp.run() }
 }

@@ -1,0 +1,11 @@
+{
+  "name": "audio-switch",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "assets": {
+    "directory": "./public",
+    "not_found_handling": "404-page"
+  },
+  // deploy creates the DNS record
+  "routes": [{ "pattern": "audioswitch.bernardyamoah.com", "custom_domain": true }]
+}

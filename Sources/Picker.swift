@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import SwiftUI
 
 /// Raycast's layout: search on top, grouped rows, one action in a bar below, over a blurred backdrop.
@@ -29,12 +30,17 @@ enum Solar: String {
     case volume = "M1.5 11.9998C1.5 12.3222 1.51299 12.6706 1.53479 13.0282C1.60847 14.237 1.64531 14.8414 1.95854 15.4228C2.24473 15.9539 2.7923 16.4692 3.33988 16.7225C3.93921 16.9998 4.62617 16.9998 6.00008 16.9998C6.51215 16.9998 6.76819 16.9998 7.0162 17.0417C7.26138 17.0831 7.50046 17.1548 7.72795 17.2552C7.95806 17.3567 8.17181 17.4977 8.59932 17.7796L8.81825 17.9239C11.3612 19.6006 12.6327 20.4389 13.7001 20.0747C13.9047 20.0049 14.1028 19.9041 14.2797 19.7797C15.2024 19.1313 15.2725 17.6226 15.4127 14.6052C15.4646 13.4879 15.5 12.5317 15.5 11.9998C15.5 11.4679 15.4646 10.5117 15.4127 9.3944C15.2725 6.37699 15.2024 4.86829 14.2797 4.21984C14.1028 4.09551 13.9047 3.9947 13.7001 3.92487C12.6327 3.56063 11.3612 4.39898 8.81825 6.07566L8.59932 6.22002C8.17181 6.50189 7.95806 6.64283 7.72795 6.74438C7.50046 6.84478 7.26138 6.9165 7.0162 6.95791C6.76819 6.99979 6.51215 6.99979 6.00008 6.99979C4.62617 6.99979 3.93921 6.99979 3.33988 7.27707C2.7923 7.53042 2.24473 8.04563 1.95854 8.57679C1.64531 9.15814 1.60847 9.76255 1.53479 10.9714C1.51299 11.329 1.5 11.6774 1.5 11.9998Z|M20 6C20 6 21.5 7.8 21.5 12C21.5 16.2 20 18 20 18M18 9C18 9 18.5 9.9 18.5 12C18.5 14.1 18 15 18 15"
     case battery = "M10 20H11.5C15.2712 20 17.1569 20 18.3284 18.8284C19.5 17.6569 19.5 15.7712 19.5 12C19.5 8.22876 19.5 6.34315 18.3284 5.17157C17.1569 4 15.2712 4 11.5 4H10C6.22876 4 4.34315 4 3.17157 5.17157C2 6.34315 2 8.22876 2 12C2 15.7712 2 17.6569 3.17157 18.8284C4.34315 20 6.22876 20 10 20ZM7 9C7 9 7.5 9.9 7.5 12C7.5 14.1 7 15 7 15M14 9C14 9 14.5 9.9 14.5 12C14.5 14.1 14 15 14 15|M10.5 9C10.5 9 11 9.9 11 12C11 14.1 10.5 15 10.5 15M20 10V14C20.9428 14 21.4142 14 21.7071 13.7071C22 13.4142 22 12.9428 22 12C22 11.0572 22 10.5858 21.7071 10.2929C21.4142 10 20.9428 10 20 10Z"
 
-    func view(_ size: Double) -> some View {
+    func image(_ size: Double) -> NSImage {
         let lines = rawValue.split(separator: "|")
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'><g fill='none' stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'><path d='\(lines[0])'/><path opacity='0.5' d='\(lines[1])'/></g></svg>"
         let image = NSImage(data: Data(svg.utf8)) ?? NSImage()
         image.isTemplate = true
-        return Image(nsImage: image).resizable().interpolation(.high).frame(width: size, height: size).accessibilityHidden(true)
+        image.size = NSSize(width: size, height: size)
+        return image
+    }
+
+    func view(_ size: Double) -> some View {
+        Image(nsImage: image(size)).resizable().interpolation(.high).frame(width: size, height: size).accessibilityHidden(true)
     }
 }
 
@@ -51,6 +57,7 @@ final class Picker {
         // the field also sends its unchanged text, for example on Return
         didSet {
             guard search != oldValue else { return }
+            problem = nil
             highlighted = shown.first?.id
             announce(or: "No match")
         }
@@ -58,7 +65,13 @@ final class Picker {
     private(set) var highlighted: Device.ID?
     /// By Bluetooth address; they arrive just after the window opens.
     var batteries: [String: Int] = [:]
+    /// What went wrong, shown in the bar until the next move.
+    var problem: String? { didSet { if let problem { AccessibilityNotification.Announcement(problem).post() } } }
+    /// Reads the batteries; ended with the window, so a stuck one cannot pile up.
+    var reader: Process?
     private var all: [Device]
+    /// Whether ⌃⌥O opens the window; another app may hold it.
+    let hotkey: Bool
     let choose: (Device) -> Void
     // the pointer may already rest where the window opens; only a moved one picks a row
     private let pointer = NSEvent.mouseLocation
@@ -70,22 +83,31 @@ final class Picker {
     var current: Device? { shown.first { $0.id == highlighted } }
     /// For every device, so the window keeps its size while you type.
     var height: Double {
-        Style.search + Style.bar + 2 * Style.edge + Double(all.count) * Style.row + Double(Set(all.map(\.side)).count) * Style.header
+        Style.search + Style.bar + 2 * Style.edge + Double(max(all.count, 1)) * Style.row + Double(Set(all.map(\.side)).count) * Style.header
     }
 
-    init(_ all: [Device], start: Side, choose: @escaping (Device) -> Void) {
-        (self.all, self.choose) = (all, choose)
-        highlighted = (likely(all.filter { $0.side == start }) ?? all.first)?.id
-        for device in all { device.onVolumeChange { [weak self] in self?.readVolume(device.id) } }
+    init(_ all: [Device], hotkey: Bool, choose: @escaping (Device) -> Void) {
+        (self.all, self.hotkey, self.choose) = (all, hotkey, choose)
+        highlighted = (likely(all.filter { $0.side == .output }) ?? all.first)?.id
+        volumeChanged = { [weak self] in self?.readVolume($0) }
+        all.forEach { $0.followVolume(true) }
     }
 
-    private func readVolume(_ id: Device.ID) {
-        if let place = all.firstIndex(where: { $0.id == id }) { all[place].readVolume() }
+    /// Stops everything still running, once the window has closed.
+    func stop() {
+        reader?.terminate()
+        volumeChanged = nil
+        all.forEach { $0.followVolume(false) }
+    }
+
+    private func readVolume(_ audio: AudioDeviceID) {
+        if let place = all.firstIndex(where: { $0.audio == audio && $0.side == .output }) { all[place].readVolume() }
     }
 
     func move(_ step: Int) {
         let shown = shown
         guard !shown.isEmpty else { return }
+        problem = nil
         let place = shown.firstIndex { $0.id == highlighted } ?? 0
         highlighted = shown[(place + step + shown.count) % shown.count].id
         announce(or: "")
@@ -135,7 +157,7 @@ struct PickerView: View {
                 .accessibilityLabel("Search sound devices")
             Rectangle().fill(Style.line).frame(height: 1)
             if shown.isEmpty {
-                Text("No device matches “\(picker.search)”").font(.system(size: 13)).foregroundStyle(Style.soft).lineLimit(1).truncationMode(.middle)
+                Text(picker.search.isEmpty ? "No sound device was found." : "No device matches “\(picker.search)”").font(.system(size: 13)).foregroundStyle(Style.soft).lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 18).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { scroll in
@@ -201,7 +223,13 @@ struct PickerView: View {
     private var bar: some View {
         HStack(spacing: 8) {
             Solar.speaker.view(15).foregroundStyle(Style.soft)
-            Text("Sound").foregroundStyle(Style.soft)
+            if let problem = picker.problem {
+                Text(problem).lineLimit(1).truncationMode(.middle)
+            } else if picker.hotkey {
+                Text("⌃⌥O opens this").foregroundStyle(Style.soft).accessibilityLabel("Control Option O opens this")
+            } else {
+                Text("Sound").foregroundStyle(Style.soft)
+            }
             Spacer()
             if let device = picker.current {
                 Button(action: picker.confirm) {
@@ -221,8 +249,10 @@ struct PickerView: View {
 }
 
 final class Panel: NSPanel, NSWindowDelegate {
-    private let picker: Picker
+    let picker: Picker
     private let done: () -> Void
+    /// While the app is still being brought to the front, losing the focus does not mean a click elsewhere.
+    var settling = false
 
     init(_ picker: Picker, done: @escaping () -> Void) {
         (self.picker, self.done) = (picker, done)
@@ -246,7 +276,7 @@ final class Panel: NSPanel, NSWindowDelegate {
     }
 
     override var canBecomeKey: Bool { true }
-    func windowDidResignKey(_ notification: Notification) { done() }
+    func windowDidResignKey(_ notification: Notification) { if !settling { done() } }
 
     // SwiftUI's own focus is lost when it is set before the window is key
     func windowDidBecomeKey(_ notification: Notification) {
