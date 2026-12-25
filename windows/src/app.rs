@@ -809,7 +809,7 @@ impl Picker {
         let _ = unsafe { SetWindowTextW(self.edit, None) };
         self.redraw_search();
         self.fill();
-        let view = self.list.borrow().app().map(|app| format!("Speaker for {}. ", app.name)).unwrap_or_default();
+        let view = self.list.borrow().app().map(|app| format!("Speaker for {}. {STAYS} ", app.name)).unwrap_or_default();
         let chosen = self.list.borrow().chosen.unwrap_or(0);
         self.speak(&format!("{view}{}", self.label(chosen)));
     }
@@ -886,6 +886,7 @@ impl Picker {
                 let problem = self.problem.borrow();
                 let (hint, with) = match &*problem {
                     Some(problem) => (problem.as_str(), paint.front()),
+                    None if self.list.borrow().picking.is_some() => (STAYS, paint.soft()),
                     None if self.hotkey => ("Ctrl + Alt + O opens this", paint.soft()),
                     None => ("Sound", paint.soft()),
                 };
@@ -901,6 +902,9 @@ impl Picker {
         }
     }
 }
+
+/// Windows moves some sound at once and leaves the rest to the app, and does not say which.
+const STAYS: &str = "If the sound stays put, restart the app.";
 
 fn pixels(length: f32, dpi: u32) -> i32 {
     (length * dpi as f32 / 96.0).round() as i32

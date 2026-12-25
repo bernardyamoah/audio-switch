@@ -31,7 +31,8 @@ Esc goes back to the first list. So does Backspace when the search is empty.
 - Windows keeps the choice for the app's program file. An app that updates into a new folder can lose it.
 - Apps that run inside the same program, such as WebView2 or Java, can show up as one row and share one speaker.
 - The choice is for the whole app. You can't send one Chrome tab to a different speaker from the others.
-- Some apps only change over when you pause and play again, or restart them. An app with its own speaker setting may ignore this one.
+- An app that is already playing may stay on its old speaker. Windows moves some sound at once and leaves the rest to the app. If the sound stays put, restart the app.
+- An app with its own speaker setting may ignore this one.
 - An app shows Not connected if its speaker is away. Until it is back, Windows normally plays the app on the default.
 - This uses a part of Windows that Microsoft does not document, so an update could break it. If Windows does not have it, the Apps list is not shown.
 
@@ -46,7 +47,7 @@ cargo build --release
 
 The file is `target\release\audio-switch.exe`. `cargo test` runs the checks, on a Mac too. `cargo build --release --features demo` builds a version with made-up devices, for screenshots.
 
-One test switches real devices and moves the sound of a real app. It changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`.
+One test switches real devices and moves the sound of real programs. It needs two outputs, plays a faint tone and changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`.
 
 ## Not tested yet
 

@@ -368,52 +368,12 @@ mod real {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::process::{Child, Command};
+        use crate::player::{KINDS, Player};
+        use std::process::Command;
         use std::time::{Duration, Instant};
+        use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
         use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-
-        fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-            let start = Instant::now();
-            loop {
-                if let Some(found) = ready() {
-                    println!("{what}: yes, after {} ms", start.elapsed().as_millis());
-                    return found;
-                }
-                assert!(start.elapsed() < Duration::from_secs(20), "{what}: not within 20 seconds");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-
-        /// Another process that plays silence until it is dropped.
-        struct Player(Child);
-
-        impl Player {
-            fn start() -> Player {
-                let path = std::env::temp_dir().join("audio-switch-silence.wav");
-                let mut wave = Vec::from(*b"RIFF");
-                wave.extend((36u32 + 96_000).to_le_bytes());
-                wave.extend(b"WAVEfmt ");
-                wave.extend(16u32.to_le_bytes());
-                // plain samples, one channel, 48000 a second of two bytes each
-                wave.extend([1u16, 1].map(u16::to_le_bytes).concat());
-                wave.extend([48_000u32, 96_000].map(u32::to_le_bytes).concat());
-                wave.extend([2u16, 16].map(u16::to_le_bytes).concat());
-                wave.extend(b"data");
-                wave.extend(96_000u32.to_le_bytes());
-                wave.resize(44 + 96_000, 0);
-                std::fs::write(&path, wave).unwrap();
-                let script = format!("(New-Object Media.SoundPlayer '{}').PlayLooping(); Start-Sleep 120", path.display());
-                Player(Command::new("powershell").args(["-NoProfile", "-Command", &script]).spawn().unwrap())
-            }
-        }
-
-        impl Drop for Player {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
 
         fn default(sound: &Sound, flow: EDataFlow, role: ERole) -> String {
             id(&unsafe { sound.enumerator.GetDefaultAudioEndpoint(flow, role) }.unwrap()).unwrap()
@@ -433,13 +393,50 @@ mod real {
             [eConsole, eMultimedia, eCommunications].map(|role| choice(&policy().unwrap(), process, role))
         }
 
-        /// Whether the process plays on that output at this moment.
-        fn plays_on(sound: &Sound, output: &str, process: u32) -> bool {
-            let device = endpoints(&sound.enumerator, eRender).into_iter().find(|d| id(d).is_ok_and(|id| id == output));
-            device
-                .iter()
-                .flat_map(sessions)
-                .any(|session| unsafe { session.GetProcessId() == Ok(process) && session.GetState() == Ok(AudioSessionStateActive) })
+        /// Every sound session of a process: the output, whether it is active, and how loud it is.
+        fn sounds(process: u32) -> Vec<(String, bool, f32)> {
+            let sound = Sound::new().unwrap();
+            let mut found = Vec::new();
+            for device in endpoints(&sound.enumerator, eRender) {
+                for session in sessions(&device) {
+                    unsafe {
+                        if session.GetProcessId() == Ok(process) {
+                            let peak = session.cast::<IAudioMeterInformation>().and_then(|meter| meter.GetPeakValue()).unwrap_or(0.0);
+                            found.push((id(&device).unwrap(), session.GetState() == Ok(AudioSessionStateActive), peak));
+                        }
+                    }
+                }
+            }
+            found
+        }
+
+        /// Waits until each player is heard on that output and on no other, and prints what became
+        /// of it. Gives back the ones that were not.
+        fn measure(step: &str, players: &[Player], output: &Device) -> Vec<String> {
+            let start = Instant::now();
+            let mut after = vec![None; players.len()];
+            while after.contains(&None) && start.elapsed() < Duration::from_secs(10) {
+                for (player, after) in players.iter().zip(&mut after).filter(|(_, after)| after.is_none()) {
+                    let mut heard = sounds(player.id());
+                    heard.retain(|(_, active, peak)| *active && *peak > 0.0005);
+                    if !heard.is_empty() && heard.iter().all(|(id, ..)| *id == output.id) {
+                        *after = Some(start.elapsed().as_millis());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let mut missing = Vec::new();
+            println!("RESULT {step}, wanted on {}:", output.name);
+            for (player, after) in players.iter().zip(after) {
+                match after {
+                    Some(after) => println!("  yes, after {after} ms: {}", player.kind),
+                    None => {
+                        println!("  NO, not within 10 seconds: {}. Its sessions: {:?}", player.kind, sounds(player.id()));
+                        missing.push(format!("{step}: {}", player.kind));
+                    }
+                }
+            }
+            missing
         }
 
         #[test]
@@ -494,15 +491,31 @@ mod real {
             }
 
             assert!(policy().is_some(), "this Windows has no choice of output for an app");
-            let usual = default(&sound, eRender, eMultimedia);
-            let player = Player::start();
-            let process = player.0.id();
-            wait("it plays on the default output", || plays_on(&sound, &usual, process).then_some(()));
+            let outputs = || devices.iter().filter(|d| d.side == Side::Output);
+            let usual = outputs().find(|d| d.current).unwrap();
+            let other = outputs().find(|d| !d.current).expect("this needs two outputs");
+            let start_all = || KINDS.map(Player::start);
+            // everything is measured before the first failure ends the test
+            let mut failed = Vec::new();
+
+            // to compare with: which of them move at all, when the whole computer does
+            let players = start_all();
+            failed.extend(measure("just started", &players, usual));
+            switch(&other.id).unwrap();
+            measure("whole computer switched, already playing", &players, other);
+            switch(&usual.id).unwrap();
+            measure("whole computer switched back, already playing", &players, usual);
+            drop(players);
+
+            let mut early = start_all();
+            failed.extend(measure("started before the choice", &early, usual));
             let start = Instant::now();
             let all = apps();
             println!("reading the apps takes {} ms: {all:?}", start.elapsed().as_millis());
-            let app = all.into_iter().find(|app| app.key.ends_with("\\powershell.exe")).expect("the player is not among the apps");
-            assert!(app.name.starts_with("Windows PowerShell"));
+            let this = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+            let chosen: Vec<App> = all.into_iter().filter(|app| app.key == this || app.key.ends_with("\\powershell.exe")).collect();
+            assert_eq!(chosen.len(), 2, "every program has to make one row");
+            assert!(chosen.iter().any(|app| app.name.starts_with("Windows PowerShell")));
 
             // Windows opens some for itself the first times
             (0..5).for_each(|_| read_on_a_thread());
@@ -512,37 +525,54 @@ mod real {
             println!("handles before and after reading the apps 50 times: {before}, {after}");
             assert!(after < before + 20, "reading the apps leaks handles");
 
-            let find = || apps().into_iter().filter(|other| other.key == app.key).collect::<Vec<_>>();
-            let restore = After(|| println!("back to {:?}: {:?}", app.output, assign(&app, app.output.as_deref())));
-
-            let other = devices.iter().find(|d| d.side == Side::Output && d.id != usual);
-            let chosen = other.map_or(&usual, |d| &d.id);
-            assign(&app, Some(chosen)).unwrap();
-            assert_eq!(choices(process), [Some(chosen.clone()), Some(chosen.clone()), Some(chosen.clone())]);
-            assert_eq!(find()[0].output.as_ref(), Some(chosen));
-            assert_eq!(output(&app), Some(Some(chosen.clone())));
-            if other.is_some() {
-                wait("its sound moves to the chosen output", || plays_on(&sound, chosen, process).then_some(()));
-                let later = Player::start();
-                wait("one started later plays there too", || plays_on(&sound, chosen, later.0.id()).then_some(()));
-                assert_eq!(find().len(), 1, "two processes of one app make two rows");
-            } else {
-                println!("NOT TESTED: only one output, so no sound could move");
+            let restore = After(|| {
+                for app in &chosen {
+                    println!("{} back to {:?}: {:?}", app.name, app.output, assign(app, app.output.as_deref()));
+                }
+            });
+            for app in &chosen {
+                assign(app, Some(&other.id)).unwrap();
+                assert_eq!(output(app), Some(Some(other.id.clone())));
             }
+            for player in &early {
+                assert_eq!(choices(player.id()), [Some(other.id.clone()), Some(other.id.clone()), Some(other.id.clone())]);
+            }
+            // where Windows keeps the choices
+            let _ = Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Multimedia\Audio\DefaultEndpoint", "/s"]).status();
 
-            // as if the number of the process now belonged to another program
-            let stranger = App { key: r"c:\another\program.exe".into(), ..app.clone() };
+            measure("speaker chosen, already playing", &early, other);
+            early[..3].iter_mut().for_each(Player::again);
+            failed.extend(measure("speaker chosen, new sound in the same process", &early[..3], other));
+            let mut late = start_all();
+            failed.extend(measure("speaker chosen, program started again", &late, other));
+            let rows = apps().into_iter().filter(|app| chosen.iter().any(|c| c.key == app.key)).count();
+            assert_eq!(rows, 2, "two processes of one app make two rows");
+
+            // as if the number of a process now belonged to another program
+            let stranger = App { key: r"c:\another\program.exe".into(), ..chosen[0].clone() };
             assert!(assign(&stranger, None).is_err());
-            assert_eq!(choices(process)[1].as_ref(), Some(chosen));
+            assert_eq!(output(&chosen[0]), Some(Some(other.id.clone())));
 
-            assign(&app, None).unwrap();
-            assert_eq!((choices(process), &find()[0].output), ([None, None, None], &None));
-            wait("its sound is back on the default output", || plays_on(&sound, &usual, process).then_some(()));
+            for app in &chosen {
+                assign(app, None).unwrap();
+                assert_eq!(output(app), Some(None));
+            }
+            for player in early.iter().chain(&late) {
+                assert_eq!(choices(player.id()), [None, None, None]);
+            }
+            measure("back to Default, already playing", &late, usual);
+            late[..3].iter_mut().for_each(Player::again);
+            failed.extend(measure("back to Default, new sound in the same process", &late[..3], usual));
+            let last = start_all();
+            failed.extend(measure("back to Default, program started again", &last, usual));
 
             drop(restore);
-            drop(player);
-            assert!(assign(&app, None).is_err(), "an app that has ended was set");
-            assert_eq!(output(&app), None);
+            drop((early, late, last));
+            for app in &chosen {
+                assert!(assign(app, None).is_err(), "an app that has ended was set");
+                assert_eq!(output(app), None);
+            }
+            assert!(failed.is_empty(), "these have to work: {failed:#?}");
         }
     }
 }

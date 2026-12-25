@@ -5,6 +5,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(all(test, windows, not(feature = "demo")))]
+mod player;
 #[cfg(windows)]
 mod sound;
 
