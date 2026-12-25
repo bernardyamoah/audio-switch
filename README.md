@@ -2,6 +2,8 @@
 
 A small Mac window to pick the sound output or microphone, opened with a hotkey from Tinycast. It works like Raycast's Set Audio Device extension, without Raycast.
 
+Each row shows the volume of that output, and the battery of Bluetooth devices that report one.
+
 It needs Xcode to build. It has only been tested on macOS 27. It makes no network requests and stores nothing.
 
 ## Set up

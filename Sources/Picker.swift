@@ -26,6 +26,8 @@ enum Solar: String {
     case laptop = "M7 18H17C18.8856 18 19.8284 18 20.4142 17.4142C21 16.8284 21 15.8856 21 14V9C21 6.17157 21 4.75736 20.1213 3.87868C19.2426 3 17.8284 3 15 3H9C6.17157 3 4.75736 3 3.87868 3.87868C3 4.75736 3 6.17157 3 9V14C3 15.8856 3 16.8284 3.58579 17.4142C4.17157 18 5.11438 18 7 18Z|M22 21H2M15 15H9"
     case microphone = "M12 16C9.23858 16 7 13.7614 7 11V8C7 5.23858 9.23858 3 12 3C14.7614 3 17 5.23858 17 8V11C17 13.7614 14.7614 16 12 16Z|M13 8L17 8M13 11L17 11M20 10V11C20 15.4183 16.4183 19 12 19M4 10V11C4 15.4183 7.58172 19 12 19M12 19V22"
     case speaker = "M16 14C16 16.2091 14.2091 18 12 18C9.79086 18 8 16.2091 8 14C8 11.7909 9.79086 10 12 10C14.2091 10 16 11.7909 16 14ZM10 6H14|M12 22C8.22876 22 6.34315 22 5.17157 20.8284C4 19.6569 4 17.7712 4 14V10C4 6.22876 4 4.34315 5.17157 3.17157C6.34315 2 8.22876 2 12 2C15.7712 2 17.6569 2 18.8284 3.17157C20 4.34315 20 6.22876 20 10V14C20 17.7712 20 19.6569 18.8284 20.8284C17.6569 22 15.7712 22 12 22Z"
+    case volume = "M1.5 11.9998C1.5 12.3222 1.51299 12.6706 1.53479 13.0282C1.60847 14.237 1.64531 14.8414 1.95854 15.4228C2.24473 15.9539 2.7923 16.4692 3.33988 16.7225C3.93921 16.9998 4.62617 16.9998 6.00008 16.9998C6.51215 16.9998 6.76819 16.9998 7.0162 17.0417C7.26138 17.0831 7.50046 17.1548 7.72795 17.2552C7.95806 17.3567 8.17181 17.4977 8.59932 17.7796L8.81825 17.9239C11.3612 19.6006 12.6327 20.4389 13.7001 20.0747C13.9047 20.0049 14.1028 19.9041 14.2797 19.7797C15.2024 19.1313 15.2725 17.6226 15.4127 14.6052C15.4646 13.4879 15.5 12.5317 15.5 11.9998C15.5 11.4679 15.4646 10.5117 15.4127 9.3944C15.2725 6.37699 15.2024 4.86829 14.2797 4.21984C14.1028 4.09551 13.9047 3.9947 13.7001 3.92487C12.6327 3.56063 11.3612 4.39898 8.81825 6.07566L8.59932 6.22002C8.17181 6.50189 7.95806 6.64283 7.72795 6.74438C7.50046 6.84478 7.26138 6.9165 7.0162 6.95791C6.76819 6.99979 6.51215 6.99979 6.00008 6.99979C4.62617 6.99979 3.93921 6.99979 3.33988 7.27707C2.7923 7.53042 2.24473 8.04563 1.95854 8.57679C1.64531 9.15814 1.60847 9.76255 1.53479 10.9714C1.51299 11.329 1.5 11.6774 1.5 11.9998Z|M20 6C20 6 21.5 7.8 21.5 12C21.5 16.2 20 18 20 18M18 9C18 9 18.5 9.9 18.5 12C18.5 14.1 18 15 18 15"
+    case battery = "M10 20H11.5C15.2712 20 17.1569 20 18.3284 18.8284C19.5 17.6569 19.5 15.7712 19.5 12C19.5 8.22876 19.5 6.34315 18.3284 5.17157C17.1569 4 15.2712 4 11.5 4H10C6.22876 4 4.34315 4 3.17157 5.17157C2 6.34315 2 8.22876 2 12C2 15.7712 2 17.6569 3.17157 18.8284C4.34315 20 6.22876 20 10 20ZM7 9C7 9 7.5 9.9 7.5 12C7.5 14.1 7 15 7 15M14 9C14 9 14.5 9.9 14.5 12C14.5 14.1 14 15 14 15|M10.5 9C10.5 9 11 9.9 11 12C11 14.1 10.5 15 10.5 15M20 10V14C20.9428 14 21.4142 14 21.7071 13.7071C22 13.4142 22 12.9428 22 12C22 11.0572 22 10.5858 21.7071 10.2929C21.4142 10 20.9428 10 20 10Z"
 
     func view(_ size: Double) -> some View {
         let lines = rawValue.split(separator: "|")
@@ -54,7 +56,9 @@ final class Picker {
         }
     }
     private(set) var highlighted: Device.ID?
-    private let all: [Device]
+    /// By Bluetooth address; they arrive just after the window opens.
+    var batteries: [String: Int] = [:]
+    private var all: [Device]
     let choose: (Device) -> Void
     // the pointer may already rest where the window opens; only a moved one picks a row
     private let pointer = NSEvent.mouseLocation
@@ -72,6 +76,11 @@ final class Picker {
     init(_ all: [Device], start: Side, choose: @escaping (Device) -> Void) {
         (self.all, self.choose) = (all, choose)
         highlighted = (likely(all.filter { $0.side == start }) ?? all.first)?.id
+        for device in all { device.onVolumeChange { [weak self] in self?.readVolume(device.id) } }
+    }
+
+    private func readVolume(_ id: Device.ID) {
+        if let place = all.firstIndex(where: { $0.id == id }) { all[place].readVolume() }
     }
 
     func move(_ step: Int) {
@@ -83,11 +92,17 @@ final class Picker {
     }
 
     func hover(_ device: Device) { if NSEvent.mouseLocation != pointer { highlighted = device.id } }
+    /// What VoiceOver says after the name.
+    func details(_ device: Device) -> [String] {
+        [device.isCurrent ? "in use" : nil, battery(device).map { "battery \($0)%" }, device.isMuted ? "muted" : device.volume.map { "volume \($0)%" }].compactMap(\.self)
+    }
+    func battery(_ device: Device) -> Int? { device.bluetooth.flatMap { batteries[$0] } }
+
     func confirm() { if let current { choose(current) } }
 
     // the search field keeps the focus, so VoiceOver has to be told
     private func announce(or none: String) {
-        AccessibilityNotification.Announcement(current.map { "\($0.name), \($0.side.title)\($0.isCurrent ? ", in use" : "")" } ?? none).post()
+        AccessibilityNotification.Announcement(current.map { "\($0.name), \($0.side.title)\(details($0).map { ", \($0)" }.joined())" } ?? none).post()
     }
 }
 
@@ -150,13 +165,27 @@ struct PickerView: View {
         .overlay(shape.strokeBorder(Style.line))
     }
 
+    // one width, so the numbers line up from row to row
+    private func level(_ icon: Solar, _ text: String) -> some View {
+        HStack(spacing: 5) {
+            icon.view(15)
+            Text(text).monospacedDigit().fixedSize()
+        }
+        .frame(width: 60, alignment: .trailing)
+    }
+
     private func row(_ device: Device) -> some View {
         Button { picker.choose(device) } label: {
             HStack(spacing: 10) {
                 device.icon.view(15).frame(width: 26, height: 26).background(Style.pill, in: .rect(cornerRadius: 7, style: .continuous))
                 Text(device.name).font(.system(size: 14, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 12)
-                if device.isCurrent { Text("In use").font(.system(size: 13)).foregroundStyle(Style.soft).fixedSize() }
+                HStack(spacing: 12) {
+                    if device.isCurrent { Text("In use").fixedSize() }
+                    if let battery = picker.battery(device) { level(.battery, "\(battery)%") }
+                    if device.isMuted { level(.volume, "Muted") } else if let volume = device.volume { level(.volume, "\(volume)%") }
+                }
+                .font(.system(size: 13)).foregroundStyle(Style.soft)
             }
             .padding(.horizontal, 10).frame(height: Style.row)
             .background(device.id == picker.highlighted ? Style.chosen : .clear, in: .rect(cornerRadius: 8, style: .continuous))
@@ -166,7 +195,7 @@ struct PickerView: View {
         .id(device.id)
         .onContinuousHover { if case .active = $0 { picker.hover(device) } }
         .accessibilityLabel(device.name)
-        .accessibilityValue(device.isCurrent ? "In use" : "")
+        .accessibilityValue(picker.details(device).joined(separator: ", "))
     }
 
     private var bar: some View {

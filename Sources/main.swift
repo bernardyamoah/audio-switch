@@ -18,6 +18,8 @@ func check() {
     precondition(likely([device(1), device(2, current: true), device(3, .virtual)])?.audio == 1)
     precondition(likely([device(1), device(3, .virtual, current: true)])?.audio == 1)
     precondition(likely([device(1, current: true)])?.audio == 1 && likely([device(3, .virtual)])?.audio == 3 && likely([]) == nil)
+    let report = #"{"SPBluetoothDataType":[{"device_connected":[{"A":{"device_address":"aa:bb:cc:dd:ee:ff","device_batteryLevelMain":"80%"}},{"B":{"device_address":"11:22:33:44:55:66","device_batteryLevelLeft":"70 %","device_batteryLevelRight":"65 %","device_batteryLevelCase":"10 %"}},{"C":{"device_address":"0"}}],"device_not_connected":[{"D":{"device_address":"9","device_batteryLevelMain":"5%"}}]}]}"#
+    precondition(batteries(in: Data(report.utf8)) == ["AA:BB:CC:DD:EE:FF": 80, "11:22:33:44:55:66": 65] && batteries(in: Data()).isEmpty)
     print("ok")
 }
 
@@ -44,6 +46,7 @@ if command == "check" {
     }
     panel = Panel(picker) { exit(0) }
     panel?.makeKeyAndOrderFront(nil)
+    if all.contains(where: { $0.kind == .bluetooth }) { Task { picker.batteries = await batteries() } }
     NSApp.run()
 } else {
     print("usage: audio-switch output|input|list|check")
