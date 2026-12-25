@@ -112,13 +112,13 @@ impl Device {
     }
 }
 
-/// A program with sound open. All its processes count as one.
+/// A program with sound open. All its processes count as one, and are looked up again before
+/// anything is set, because Windows gives the number of an ended process to another program.
 #[derive(Clone, Debug, PartialEq)]
 struct App {
     /// Its package or file, which tells it apart from another of the same name.
     key: String,
     name: String,
-    processes: Vec<u32>,
     /// The device chosen for it alone; none follows the computer's default.
     output: Option<String>,
 }
@@ -146,6 +146,15 @@ fn session_file(identifier: &str) -> Option<&str> {
 fn file_name(path: &str) -> &str {
     let name = path.rsplit('\\').next().unwrap_or(path);
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// The name an app gave its sound, if all of it has the same. Programs that share a host, such as
+/// WebView2, do not, and then the host's own name is the honest one.
+fn shared_name(names: &[String]) -> Option<&str> {
+    // "@" starts a place in a file where Windows would look the name up
+    let mut given = names.iter().map(|name| name.trim()).filter(|name| !name.is_empty() && !name.starts_with('@'));
+    let first = given.next()?;
+    given.all(|name| name == first).then_some(first)
 }
 
 enum Row {
@@ -305,12 +314,12 @@ impl List {
         self.chosen = Some(places[next % places.len()]);
     }
 
-    /// Takes a new set of devices, keeping the highlight where it was if that is still there.
-    fn replace(&mut self, devices: Vec<Device>) {
+    /// Takes new devices or apps, keeping the highlight where it was if that is still there.
+    fn change(&mut self, change: impl FnOnce(&mut List)) {
         let kept = self.chosen.and_then(|row| self.key(row)).map(str::to_owned);
-        self.devices = devices;
+        change(self);
         self.build();
-        self.chosen = self.find(|row| self.key(row) == kept.as_deref()).or_else(|| self.likely());
+        self.chosen = self.find(|row| kept.is_some() && self.key(row) == kept.as_deref()).or_else(|| self.likely());
     }
 
     /// Shows the speakers for an app, or with none goes back to the app it was showing them for.
@@ -336,7 +345,7 @@ mod tests {
     }
 
     fn app(name: &str, output: Option<&str>) -> App {
-        App { key: name.to_lowercase(), name: name.into(), processes: vec![1], output: output.map(Into::into) }
+        App { key: name.to_lowercase(), name: name.into(), output: output.map(Into::into) }
     }
 
     fn with_apps() -> List {
@@ -391,11 +400,11 @@ mod tests {
     fn keeps_the_highlight_when_devices_change() {
         let mut list = list();
         list.step(true);
-        list.replace(vec![device("a", Side::Output, true), device("c", Side::Input, true)]);
+        list.change(|l| l.devices = vec![device("a", Side::Output, true), device("c", Side::Input, true)]);
         assert_eq!(chosen(&list), "c");
-        list.replace(vec![device("a", Side::Output, true)]);
+        list.change(|l| l.devices = vec![device("a", Side::Output, true)]);
         assert_eq!(chosen(&list), "a");
-        list.replace(vec![]);
+        list.change(|l| l.devices.clear());
         assert!(list.current().is_none());
     }
 
@@ -416,6 +425,29 @@ mod tests {
     }
 
     #[test]
+    fn apps_that_come_later_move_nothing() {
+        let mut list = list();
+        list.step(true);
+        let before = list.chosen;
+        list.change(|l| l.apps = with_apps().apps);
+        assert_eq!((list.chosen, chosen(&list), list.rows.len()), (before, "c", 9));
+
+        list.apps.clear();
+        list.filter("chrome".into());
+        assert!(list.current().is_none());
+        list.change(|l| l.apps = with_apps().apps);
+        assert_eq!((list.search.as_str(), list.rows.len(), chosen(&list)), ("chrome", 2, "chrome"));
+    }
+
+    #[test]
+    fn uses_the_name_all_the_sound_of_an_app_has() {
+        let shared = |names: &[&str]| shared_name(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>()).map(str::to_owned);
+        assert_eq!(shared(&["", "Music ", "Music", "@%SystemRoot%\\x.dll,-1"]).as_deref(), Some("Music"));
+        assert_eq!(shared(&["Music", "Chat"]), None);
+        assert_eq!(shared(&[""]), None);
+    }
+
+    #[test]
     fn picks_a_speaker_for_an_app_and_goes_back() {
         let mut list = with_apps();
         list.pick(Some(1));
@@ -429,7 +461,7 @@ mod tests {
         list.pick(Some(0));
         assert_eq!((list.label(1).as_str(), chosen(&list)), ("Default, in use", "a"));
         // its speakers can go away meanwhile
-        list.replace(vec![device("c", Side::Input, true)]);
+        list.change(|l| l.devices = vec![device("c", Side::Input, true)]);
         assert_eq!((list.rows.len(), chosen(&list)), (2, ""));
     }
 

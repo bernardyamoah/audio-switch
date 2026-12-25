@@ -15,7 +15,7 @@ Windows may warn you the first time, because the file is not signed. Choose More
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default, untick Start with Windows, quit, and delete the file.
+It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file.
 
 ## One app on its own speaker
 
@@ -27,6 +27,9 @@ Music can go to one speaker and a game to another. Under Apps, the window lists 
 Esc goes back to the first list. So does Backspace when the search is empty.
 
 - Windows remembers the choice, also after a restart. Audio Switch saves nothing.
+- A closed app is not in the list. To set it back to Default, open it and play something first. Or press Reset in Windows' Volume mixer (Settings, System, Sound), which resets every app.
+- Windows keeps the choice for the app's program file. An app that updates into a new folder can lose it.
+- Apps that run inside the same program, such as WebView2 or Java, can show up as one row and share one speaker.
 - The choice is for the whole app. You can't send one Chrome tab to a different speaker from the others.
 - Some apps only change over when you pause and play again, or restart them. An app with its own speaker setting may ignore this one.
 - An app shows Not connected if its speaker is away. Until it is back, Windows normally plays the app on the default.

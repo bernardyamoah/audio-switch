@@ -19,7 +19,7 @@ jobs:
         shell: pwsh
         working-directory: windows
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -37,7 +37,6 @@ jobs:
           $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
           if (-not $text.Contains("PerMonitorV2")) { throw "The manifest is not in the exe" }
           New-Item -ItemType Directory "$env:RUNNER_TEMP/out" | Out-Null
-          Copy-Item $exe "$env:RUNNER_TEMP/out"
 
       - name: Build the demo
         run: cargo build --release --locked --features demo --target-dir target/demo
@@ -110,6 +109,22 @@ jobs:
                       rows[n] = text.ToString();
                   }
                   return rows;
+              }
+              [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, ref Rect l);
+              // a double click in the middle of a row, or a single one
+              public static void ClickRow(IntPtr list, int row, bool twice) {
+                  Rect rect = new Rect();
+                  SendMessage(list, 0x198, (IntPtr)row, ref rect);
+                  Click(list, (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2, twice ? 0x203u : 0);
+              }
+              // the window itself takes no double clicks, so there the second press is one like the first
+              public static void Click(IntPtr window, int x, int y, uint second) {
+                  IntPtr at = (IntPtr)(y << 16 | x);
+                  PostMessage(window, 0x201, (IntPtr)1, at);
+                  PostMessage(window, 0x202, IntPtr.Zero, at);
+                  if (second == 0) return;
+                  PostMessage(window, second, (IntPtr)1, at);
+                  PostMessage(window, 0x202, IntPtr.Zero, at);
               }
               public static int Chosen(IntPtr list) { return (int)SendMessage(list, 0x188, IntPtr.Zero, IntPtr.Zero); }
               public static IntPtr Find(IntPtr parent, string name) { return FindWindowEx(parent, IntPtr.Zero, name, null); }
@@ -253,9 +268,14 @@ jobs:
                       Show-Speakers $window "chrome"
                       Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
                       Save-Picture $window "demo-app-$look"
+                      if ($look -eq "dark") {
+                          Test-Name $window "Edit" 50004 "Search speakers for Chrome"
+                          Test-Name $window "ListBox" 50008 "Speakers for Chrome"
+                      }
                       # back by one key in light and by the other in dark, to the app it came from
                       Send-Key $window $(if ($look -eq "light") { "Escape" } else { "Back" })
                       Assert-Rows $window "Output" "Chrome, App, set to Default"
+                      if ($look -eq "dark") { Test-Name $window "ListBox" 50008 "Sound devices" }
                   }
                   Close-Picker $window
               }
@@ -282,6 +302,34 @@ jobs:
                   Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Chrome, App, set to Default"
                   Send-Key $window "Escape"
                   Wait-Closed
+
+                  # the second half of a double click must not choose the speaker that is now under it
+                  foreach ($place in "row", "bar") {
+                      $window = Open-Picker
+                      Send-Text $window "game"
+                      Assert-Rows $window "Apps" "Racing Game, App, set to Speakers (Realtek Audio)"
+                      if ($place -eq "row") {
+                          [Win]::ClickRow([Win]::Find($window, "ListBox"), 1, $true)
+                      } else {
+                          $rect = New-Object Win+Rect
+                          [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+                          [Win]::Click($window, $rect.Right - $rect.Left - 40, $rect.Bottom - $rect.Top - 20, 0x201)
+                      }
+                      Start-Sleep -Milliseconds 800
+                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on the $place chose a speaker" }
+                      if ([Win]::Rows([Win]::Find($window, "ListBox"))[0] -ne "Racing Game") { throw "A double click on the $place did not show the speakers" }
+                      Close-Picker $window
+                  }
+                  # and a click after a moment does
+                  $window = Open-Picker
+                  Show-Speakers $window "game"
+                  Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+                  Start-Sleep -Milliseconds 800
+                  [Win]::ClickRow([Win]::Find($window, "ListBox"), 1, $false)
+                  Wait-Closed
+                  $window = Open-Picker
+                  Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Racing Game, App, set to Default"
+                  Close-Picker $window
               }
 
               $before = Get-Held
@@ -307,13 +355,41 @@ jobs:
               Stop-App
           }
 
+          # apps that take three seconds to find must hold up nothing, and move nothing when they come
+          $env:AUDIO_SWITCH_DEMO = "slow"
+          $app = Start-Hidden
+          function Assert-NoApps { if ([Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps") { throw "The window waited for the apps" } }
+          $window = Open-Picker
+          Send-Key $window "Down"
+          Assert-NoApps
+          Assert-Rows $window "Output" "Microphone Array, Input, in use"
+          $rect = New-Object Win+Rect
+          [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+          Save-Picture $window "slow-before"
+          Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps did not come"
+          Start-Sleep -Milliseconds 300
+          Assert-Rows $window "Output" "Microphone Array, Input, in use" "Chrome, App, set to Default"
+          $later = New-Object Win+Rect
+          [Win]::GetWindowRect($window, [ref]$later) | Out-Null
+          if ($later.Left -ne $rect.Left -or $later.Top -ne $rect.Top -or $later.Bottom -le $rect.Bottom) { throw "The window did not grow downwards" }
+          Save-Picture $window "slow-after"
+          Close-Picker $window
+          $window = Open-Picker
+          Assert-NoApps
+          Send-Key $window "Return"
+          Wait-Closed
+          $window = Open-Picker
+          Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
+          Close-Picker $window
+          Stop-App
+
           # many apps, names too long to fit, and a choice Windows refuses
           $env:AUDIO_SWITCH_DEMO = "awkward"
           $app = Start-Hidden
           $window = Open-Picker
           Send-Key $window "Up"
           Send-Key $window "Up"
-          Assert-Rows $window "Output" "The Extraordinarily Long Name of Video Meeting Program Number 9, App, set to Living Room Television with Surround Sound (High Definition Audio Device)"
+          Assert-Rows $window "Output" "The Extraordinarily Long Name of Video Meeting Program Number 12, App, set to Living Room Television with Surround Sound (High Definition Audio Device)"
           Save-Picture $window "awkward-end"
           Send-Key $window "Return"
           Send-Key $window "Up"
@@ -324,11 +400,18 @@ jobs:
           Stop-App
           if ($wrong.Count) { throw ($wrong -join "`n") }
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
-          name: audio-switch-windows
+          name: audio-switch-windows-pictures
           path: ${{ runner.temp }}/out
+
+      # last, so there is no exe to download from a failed job
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: audio-switch-windows
+          path: windows/target/release/audio-switch.exe
+          if-no-files-found: error
 
   # a virtual sound card, so the real code can switch real devices
   sound:
@@ -339,20 +422,31 @@ jobs:
         shell: pwsh
         working-directory: windows
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      # the next step downloads this driver by address alone, so look at any change before trusting it
-      - name: Check the driver is the known one
+      # only for devcon.exe, Microsoft's tool to add a device
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LABSN/sound-ci-helpers
+          ref: 19599c3a177e6420c061a473b5aa63d1bc73c925
+          path: helper
+          persist-credentials: false
+
+      - name: Install a virtual sound card
         run: |
+          $ErrorActionPreference = "Stop"
           $file = "$env:RUNNER_TEMP/cable.zip"
           Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip -OutFile $file
           $hash = (Get-FileHash $file).Hash
           if ($hash -ne "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90") { throw "The driver has changed: $hash" }
-
-      - name: Install a virtual sound card
-        uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925
+          Expand-Archive $file "$env:RUNNER_TEMP/cable"
+          & "$env:GITHUB_WORKSPACE/helper/windows/devcon.exe" install "$env:RUNNER_TEMP\cable\vbMmeCable64_win10.inf" VBAudioVACWDM
+          if (-not (Get-PnpDevice -Class MEDIA -Status OK | Where-Object HardwareID -Contains "VBAudioVACWDM")) { throw "The sound card does not work" }
+          Restart-Service AudioEndpointBuilder, AudioSrv -Force
+          # the runner denies the microphone, and with it every input
+          reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
 
       - name: Switch real devices and move an app
         run: cargo test --locked switches_real_sound -- --ignored --nocapture 2>&1 | Tee-Object -Append $env:GITHUB_STEP_SUMMARY

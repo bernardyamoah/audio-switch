@@ -1,9 +1,11 @@
 //! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
 use crate::sound::{self, Sound};
-use crate::{List, RETURN, Row, Segment, segments, solar};
+use crate::{List, RETURN, Row, Segment, Side, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Instant;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dwm::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::*},
@@ -24,6 +26,7 @@ const TRAY_CLASS: PCWSTR = w!("AudioSwitchTray");
 const PICKER_CLASS: PCWSTR = w!("AudioSwitchPicker");
 const TRAY: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
+const APPS: u32 = WM_APP + 3;
 /// Return on the tray icon; the windows crate only has the click.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EDIT: usize = 1;
@@ -38,7 +41,14 @@ struct App {
     hotkey: bool,
     icon: Cell<HICON>,
     light: Cell<bool>,
+    /// Whether the apps are being read.
+    reading: Cell<bool>,
+    /// How many there were last time.
+    apps: Cell<usize>,
 }
+
+/// The apps that were read, on their way to the window.
+static FOUND: Mutex<Option<Vec<crate::App>>> = Mutex::new(None);
 
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
@@ -110,6 +120,8 @@ fn start() -> Result<&'static App> {
             hotkey: RegisterHotKey(Some(window), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'O' as u32).is_ok(),
             icon: Cell::new(tray_icon(light)),
             light: Cell::new(light),
+            reading: Cell::new(false),
+            apps: Cell::new(0),
         }));
         APP.set(Some(app));
         app.add_icon();
@@ -150,6 +162,27 @@ impl App {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &data);
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+        }
+    }
+
+    /// Reads the apps on a thread that ends with it, because a slow disk can hold up their names.
+    /// One at a time, so that stuck ones cannot pile up.
+    fn read_apps(&self) {
+        if self.reading.replace(true) {
+            return;
+        }
+        let window = self.window.0 as isize;
+        let read = move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let apps = sound::apps();
+            CoUninitialize();
+            if let Ok(mut found) = FOUND.lock() {
+                *found = Some(apps);
+            }
+            let _ = PostMessageW(Some(HWND(window as _)), APPS, WPARAM(0), LPARAM(0));
+        };
+        if std::thread::Builder::new().spawn(read).is_err() {
+            self.reading.set(false);
         }
     }
 
@@ -240,6 +273,16 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
             _ => {}
         },
         OPEN | WM_HOTKEY => open(app),
+        APPS => {
+            let found = FOUND.lock().ok().and_then(|mut found| found.take());
+            if let Some(apps) = found {
+                app.reading.set(false);
+                app.apps.set(apps.len());
+                if let Some(picker) = picker() {
+                    picker.show_apps(apps);
+                }
+            }
+        }
         WM_SETTINGCHANGE => {
             let light = is_light(w!("SystemUsesLightTheme"));
             if app.light.replace(light) != light {
@@ -285,6 +328,8 @@ struct Picker {
     back: Owned<HBRUSH>,
     font: Owned<HFONT>,
     dpi: u32,
+    /// The most the window can be high.
+    limit: i32,
     hotkey: bool,
     /// Windows 10 gives the window no edge of its own.
     edged: bool,
@@ -296,14 +341,16 @@ struct Picker {
     action_left: Cell<f32>,
     /// What went wrong, shown in the bar until the next move.
     problem: RefCell<Option<String>>,
+    /// When the view last changed, and when the apps came in.
+    turned: Cell<Option<Instant>>,
+    grown: Cell<Option<Instant>>,
 }
 
 impl Picker {
     fn open(app: &App) -> Result<()> {
         unsafe {
             let mut sound = Sound::new()?;
-            // apps are read once: one started later takes the focus, which closes this window
-            let list = List::new(sound.devices(), sound.apps());
+            let list = List::new(sound.devices(), Vec::new());
             let mut pointer = POINT::default();
             let _ = GetCursorPos(&mut pointer);
             let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
@@ -313,10 +360,9 @@ impl Picker {
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same)?;
             let px = |v: f32| pixels(v, dpi);
             let area = info.rcWork;
-            // for every device, so the window keeps its size while you type
-            let content: i32 = list.rows.iter().map(|row| px(row_height(row))).sum();
-            let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
-            let height = (top + content + edge + px(BAR)).min(px(560.0)).min((area.bottom - area.top) * 8 / 10);
+            let limit = px(560.0).min((area.bottom - area.top) * 8 / 10);
+            // room for as many apps as last time, so the window seldom has to grow
+            let height = window_height(&list, app.apps.get(), dpi).min(limit);
             let width = px(WIDTH).min(area.right - area.left);
             let (x, y) = ((area.left + area.right - width) / 2, area.top + (area.bottom - area.top) / 5);
 
@@ -372,6 +418,7 @@ impl Picker {
                 )
             };
             let visible = WS_VISIBLE.0 as i32;
+            let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
             let children = || -> Result<(HWND, HWND)> {
                 let edit =
                     child(EDIT, w!("EDIT"), PCWSTR::null(), visible | ES_AUTOHSCROLL, px(18.0), px(16.0), width - 2 * px(18.0), px(24.0))?;
@@ -403,6 +450,7 @@ impl Picker {
                 back,
                 font,
                 dpi,
+                limit,
                 hotkey: app.hotkey,
                 edged,
                 pointer: Cell::new(pointer),
@@ -410,16 +458,12 @@ impl Picker {
                 composing: Cell::new(false),
                 action_left: Cell::new(f32::MAX),
                 problem: RefCell::new(None),
+                turned: Cell::new(None),
+                grown: Cell::new(None),
             });
             PICKER.set(Some(picker.clone()));
 
-            if let Some(names) = &picker.names {
-                for (control, name) in [(edit, w!("Search sound devices")), (rows, w!("Sound devices"))] {
-                    for property in NAME {
-                        let _ = names.SetHwndPropStr(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, property, name);
-                    }
-                }
-            }
+            picker.name_controls();
             send(edit, WM_SETFONT, picker.font.0 as usize, 0);
             send(edit, EM_SETLIMITTEXT, 200, 0);
             // so typed text and the hint start at the same place
@@ -439,12 +483,61 @@ impl Picker {
             let _ = set(DWMWA_CLOAK, 0);
             let _ = SetForegroundWindow(window);
             picker.announce();
+            // once for each window: an app started later takes the focus, which closes this one
+            app.read_apps();
             Ok(())
         }
     }
 
     fn close(&self) {
         let _ = unsafe { DestroyWindow(self.window) };
+    }
+
+    fn name_controls(&self) {
+        let Some(names) = &self.names else { return };
+        let (search, rows) = match self.list.borrow().app() {
+            Some(app) => (format!("Search speakers for {}", app.name), format!("Speakers for {}", app.name)),
+            None => ("Search sound devices".into(), "Sound devices".into()),
+        };
+        for (control, name) in [(self.edit, HSTRING::from(search)), (self.rows, HSTRING::from(rows))] {
+            for property in NAME {
+                let _ = unsafe { names.SetHwndPropStr(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, property, &name) };
+            }
+        }
+    }
+
+    /// Adds the apps below the devices. The window grows downwards, so only its bar moves.
+    fn show_apps(&self, apps: Vec<crate::App>) {
+        let chosen = self.list.borrow().chosen;
+        let top = send(self.rows, LB_GETTOPINDEX, 0, 0);
+        self.list.borrow_mut().change(|list| list.apps = apps);
+        let height = {
+            let list = self.list.borrow();
+            window_height(&list, list.apps.len(), self.dpi).min(self.limit)
+        };
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.window, &mut client);
+            let edge = pixels(EDGE, self.dpi);
+            let rows = height - pixels(SEARCH + 1.0 + EDGE, self.dpi) - edge - pixels(BAR, self.dpi);
+            for (window, width, height) in [(self.window, client.right, height), (self.rows, client.right - 2 * edge, rows)] {
+                let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        self.grown.set(Some(Instant::now()));
+        self.fill();
+        send(self.rows, LB_SETTOPINDEX, top as usize, 0);
+        if self.list.borrow().chosen != chosen {
+            self.announce();
+        }
+    }
+
+    /// Whether a click may have been meant for what was there a moment ago, such as the second
+    /// half of a double click. What the apps moved are only they themselves and the bar.
+    fn too_soon(&self, moved: bool) -> bool {
+        let limit = unsafe { GetDoubleClickTime() } as u128;
+        let recent = |when: &Cell<Option<Instant>>| when.get().is_some_and(|when| when.elapsed().as_millis() < limit);
+        recent(&self.turned) || moved && recent(&self.grown)
     }
 
     /// Puts every row into the native list.
@@ -526,6 +619,8 @@ impl Picker {
             if self.composing.get() || GetWindowTextLengthW(self.edit) > 0 {
                 return;
             }
+            let speakers = self.list.borrow().picking.is_some();
+            let hint = if speakers { w!("Search speakers\u{2026}") } else { w!("Search sound devices\u{2026}") };
             let mut place = RECT::default();
             send(self.edit, EM_GETRECT, 0, &mut place as *mut RECT as isize);
             // the caret inverts what is under it, so it must be away while that changes
@@ -534,7 +629,7 @@ impl Picker {
             let old = SelectObject(dc, (*self.font).into());
             SetTextColor(dc, gdi(self.paint.soft()));
             SetBkColor(dc, gdi(self.paint.back()));
-            let _ = TextOutW(dc, place.left, place.top, w!("Search sound devices\u{2026}").as_wide());
+            let _ = TextOutW(dc, place.left, place.top, hint.as_wide());
             SelectObject(dc, old);
             ReleaseDC(Some(self.edit), dc);
             if hidden {
@@ -557,7 +652,7 @@ impl Picker {
                 list.chosen.and_then(|row| list.key(row)).map(str::to_owned)
             };
             let before = chosen();
-            self.list.borrow_mut().replace(new);
+            self.list.borrow_mut().change(|list| list.devices = new);
             self.fill();
             if chosen() != before {
                 self.announce();
@@ -600,6 +695,10 @@ impl Picker {
         let row = send(self.rows, LB_ITEMFROMPOINT, 0, l.0) as usize & 0xffff;
         self.list.borrow().key(row)?;
         unsafe { PtInRect(&self.place(row), point).as_bool() }.then_some(row)
+    }
+
+    fn is_app(&self, row: usize) -> bool {
+        matches!(self.list.borrow().rows.get(row), Some(Row::App(_)))
     }
 
     fn hover(&self, l: LPARAM) {
@@ -663,7 +762,7 @@ impl Picker {
         if view.is_some() {
             self.pick(view);
         } else if let Some(app) = app {
-            let result = self.sound.borrow().assign(&app, device.as_ref().map(|d| d.id.as_str()));
+            let result = sound::assign(&app, device.as_ref().map(|d| d.id.as_str()));
             if result.is_ok() {
                 return self.close();
             }
@@ -683,6 +782,8 @@ impl Picker {
     fn pick(&self, app: Option<usize>) {
         self.problem.take();
         self.list.borrow_mut().pick(app);
+        self.turned.set(Some(Instant::now()));
+        self.name_controls();
         let _ = unsafe { SetWindowTextW(self.edit, None) };
         self.redraw_search();
         self.fill();
@@ -783,6 +884,15 @@ fn pixels(length: f32, dpi: u32) -> i32 {
     (length * dpi as f32 / 96.0).round() as i32
 }
 
+/// For every device and that many apps, so the window keeps its size while you type.
+fn window_height(list: &List, apps: usize, dpi: u32) -> i32 {
+    let sides = [Side::Output, Side::Input].iter().filter(|&&side| list.devices.iter().any(|d| d.side == side)).count();
+    let headings = sides + (apps > 0) as usize;
+    let rows = (list.devices.len() + apps).max(1);
+    let around = pixels(SEARCH + 1.0 + EDGE, dpi) + pixels(EDGE, dpi) + pixels(BAR, dpi);
+    around + headings as i32 * pixels(HEADING, dpi) + rows as i32 * pixels(ROW, dpi)
+}
+
 fn row_height(row: &Row) -> f32 {
     if matches!(row, Row::Heading(_)) { HEADING } else { ROW }
 }
@@ -827,13 +937,13 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
             return LRESULT(picker.back.0 as isize);
         },
         WM_COMMAND if l.0 == picker.edit.0 as isize && (w.0 >> 16) as u32 == EN_CHANGE => picker.search(),
-        WM_LBUTTONDOWN => picker.pressed.set(true),
+        WM_LBUTTONDOWN => picker.pressed.set(!picker.too_soon(true)),
         WM_LBUTTONUP => {
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(window, &mut client) };
             let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
             let on_action = y >= client.bottom - pixels(BAR, picker.dpi) && x >= pixels(picker.action_left.get(), picker.dpi);
-            if picker.pressed.take() && on_action {
+            if picker.pressed.take() && on_action && !picker.too_soon(true) {
                 picker.confirm();
             }
         }
@@ -892,12 +1002,14 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
             }
             // the native list would take the focus from the search field
             (LIST, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {
-                picker.pressed.set(true);
+                let on_app = picker.row_at(l).is_some_and(|row| picker.is_app(row));
+                picker.pressed.set(!picker.too_soon(on_app));
                 return LRESULT(0);
             }
             (LIST, WM_LBUTTONUP) => {
                 if picker.pressed.take()
                     && let Some(row) = picker.row_at(l)
+                    && !picker.too_soon(picker.is_app(row))
                 {
                     picker.list.borrow_mut().chosen = Some(row);
                     picker.confirm();
