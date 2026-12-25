@@ -6,10 +6,29 @@ It needs Xcode to build. It has only been tested on macOS 27. It makes no networ
 
 ## Set up
 
-1. Run `./build.sh`. It builds, checks and installs into `~/Library/Application Support/audio-switch`.
-2. In Tinycast, open Settings, Commands, and turn custom commands on.
-3. Click Import Raycast Scripts and choose this repo's `commands` folder. Keep the folder where it is: Tinycast runs the scripts from there.
-4. Give Switch Audio Output a hotkey, such as Control + Option + O. The window lists outputs and microphones, so one hotkey is enough. Switch Audio Input opens the same window, starting on the microphones.
+![The four setup steps, played one after another](docs/setup.gif)
+
+1. Download it and run the build script. It builds, checks and installs into `~/Library/Application Support/audio-switch`, and prints `ok`.
+
+   ```bash
+   git clone https://github.com/bernardyamoah/audio-switch.git && cd audio-switch && ./build.sh
+   ```
+
+   <img src="docs/step-1.png" width="560" alt="A terminal with the download and build commands, ending in ok">
+
+2. In Tinycast, open Settings, Commands, and turn on Enable custom commands. Click Import Raycast Scripts, choose this repo's `commands` folder, and confirm. Keep the folder where it is: Tinycast runs the scripts from there.
+
+   <img src="docs/step-2.png" width="560" alt="Tinycast's Commands settings with the commands folder chosen for import">
+
+3. Give Switch Audio Output a hotkey, such as Control + Option + O. The window lists outputs and microphones, so one hotkey is enough. Switch Audio Input opens the same window, starting on the microphones.
+
+   <img src="docs/step-3.png" width="560" alt="Control, Option and O recorded as the hotkey for Switch Audio Output">
+
+4. Press the hotkey, then Return to switch to the highlighted device.
+
+   <img src="docs/step-4.png" width="560" alt="The device window with the speakers highlighted and the headphones in use">
+
+Tinycast's settings are redrawn and simplified here, so yours will look a little different.
 
 ## Use
 
