@@ -368,7 +368,7 @@ mod real {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::player::{KINDS, POWERSHELL, Player};
+        use crate::player::{FOLLOWS, KINDS, POWERSHELL, Player, ROUTED};
         use std::time::{Duration, Instant};
         use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -412,9 +412,6 @@ mod real {
         /// Waits until each player is heard on that output and on no other, and prints what became
         /// of it. Gives back the ones that were not.
         fn measure(step: &str, players: &[Player], output: &Device) -> Vec<String> {
-            if players.is_empty() {
-                return Vec::new();
-            }
             let start = Instant::now();
             let mut after = vec![None; players.len()];
             while after.contains(&None) && start.elapsed() < Duration::from_secs(10) {
@@ -444,85 +441,72 @@ mod real {
             missing
         }
 
-        /// Whether two outputs can play at the same time, by id and with no choice for any app.
-        fn play_together(one: &Device, two: &Device) -> bool {
-            let step = format!("RIG, {} and {} at once", one.name, two.name);
-            let first = [Player::on(&one.id)];
-            let alone = measure(&step, &first, one).is_empty();
-            let second = [Player::on(&two.id)];
-            alone && measure(&step, &second, two).is_empty() && measure(&step, &first, one).is_empty()
-        }
-
-        /// Measures what becomes of sound from these players when their programs get another output
-        /// and go back to Default. Gives back what has to work and did not.
-        fn follow(kinds: &[&'static str], usual: &Device, other: &Device) -> Vec<String> {
-            let start_all = || {
+        /// Measures what becomes of a player's sound when its program gets another output and goes back
+        /// to Default. Gives back what has to work and did not.
+        fn follow(kind: &'static str, usual: &Device, other: &Device) -> Vec<String> {
+            let start = || {
                 // an output can stay taken for a moment after the last program on it has ended
                 std::thread::sleep(Duration::from_secs(2));
-                kinds.iter().map(|kind| Player::start(kind)).collect::<Vec<_>>()
+                [Player::start(kind)]
             };
-            let can_start_again = kinds.iter().filter(|kind| **kind != POWERSHELL).count();
             let mut failed = Vec::new();
+            // the others stay where they are until they open a new stream; that is only printed, so
+            // a Windows that moves them too does not fail here
+            let moves = kind == FOLLOWS || kind == ROUTED;
 
-            // to compare with: which of them move when the whole computer does
-            let players = start_all();
-            let wrong = measure("just started", &players, usual);
+            let mut player = start();
+            let wrong = measure("just started", &player, usual);
             assert!(wrong.is_empty(), "TEST RIG, not the feature: {wrong:#?}");
+            // to compare with: whether it moves when the whole computer does
             switch(&other.id).unwrap();
-            measure("whole computer switched, already playing", &players, other);
+            measure("whole computer switched, already playing", &player, other);
             switch(&usual.id).unwrap();
-            measure("whole computer switched back, already playing", &players, usual);
-            drop(players);
+            measure("whole computer switched back, already playing", &player, usual);
+            drop(player);
 
-            let mut players = start_all();
-            let wrong = measure("started before the choice", &players, usual);
+            player = start();
+            let wrong = measure("started before the choice", &player, usual);
             assert!(wrong.is_empty(), "TEST RIG, not the feature: {wrong:#?}");
-            let chosen = player_apps();
-            // made after the players, so it runs while they still do
-            let _restore = After(|| {
-                for app in &chosen {
-                    println!("{} back to {:?}: {:?}", app.name, app.output, assign(app, app.output.as_deref()));
-                }
-            });
-            for app in &chosen {
-                assign(app, Some(&other.id)).unwrap();
-                assert_eq!(output(app), Some(Some(other.id.clone())));
+            let app = player_apps().remove(0);
+            // Windows only changes the choice of a program that has sound open. This is made after
+            // the player, so when a step fails it runs before the player ends.
+            let restore = After(|| println!("{} back to {:?}: {:?}", app.name, app.output, assign(&app, app.output.as_deref())));
+            assign(&app, Some(&other.id)).unwrap();
+            assert_eq!(output(&app), Some(Some(other.id.clone())));
+            assert_eq!(choices(player[0].id()), [Some(other.id.clone()), Some(other.id.clone()), Some(other.id.clone())]);
+            let wrong = measure("speaker chosen, already playing", &player, other);
+            failed.extend(wrong.into_iter().filter(|_| moves));
+            if kind != POWERSHELL {
+                player[0].again();
+                failed.extend(measure("speaker chosen, new sound in the same process", &player, other));
             }
-            for player in &players {
-                assert_eq!(choices(player.id()), [Some(other.id.clone()), Some(other.id.clone()), Some(other.id.clone())]);
-            }
-            measure("speaker chosen, already playing", &players, other);
-            let first = &mut players[..can_start_again];
-            first.iter_mut().for_each(Player::again);
-            failed.extend(measure("speaker chosen, new sound in the same process", first, other));
-            drop(players);
-            players = start_all();
-            failed.extend(measure("speaker chosen, program started again", &players, other));
+            drop(player);
+            player = start();
+            failed.extend(measure("speaker chosen, program started again", &player, other));
 
-            // as if the number of a process now belonged to another program
-            let stranger = App { key: r"c:\another\program.exe".into(), ..chosen[0].clone() };
+            // as if the number of the process now belonged to another program
+            let stranger = App { key: r"c:\another\program.exe".into(), ..app.clone() };
             assert!(assign(&stranger, None).is_err());
-            assert_eq!(output(&chosen[0]), Some(Some(other.id.clone())));
+            assert_eq!(output(&app), Some(Some(other.id.clone())));
 
-            for app in &chosen {
-                assign(app, None).unwrap();
-                assert_eq!(output(app), Some(None));
+            assign(&app, None).unwrap();
+            assert_eq!(output(&app), Some(None));
+            assert_eq!(choices(player[0].id()), [None, None, None]);
+            let wrong = measure("back to Default, already playing", &player, usual);
+            failed.extend(wrong.into_iter().filter(|_| moves));
+            if kind != POWERSHELL {
+                player[0].again();
+                failed.extend(measure("back to Default, new sound in the same process", &player, usual));
             }
-            for player in &players {
-                assert_eq!(choices(player.id()), [None, None, None]);
-            }
-            measure("back to Default, already playing", &players, usual);
-            let first = &mut players[..can_start_again];
-            first.iter_mut().for_each(Player::again);
-            failed.extend(measure("back to Default, new sound in the same process", first, usual));
-            drop(players);
-            players = start_all();
-            failed.extend(measure("back to Default, program started again", &players, usual));
-            drop(players);
-            for app in &chosen {
-                assert!(assign(app, None).is_err(), "an app that has ended was set");
-                assert_eq!(output(app), None);
-            }
+            drop(player);
+            player = start();
+            failed.extend(measure("back to Default, program started again", &player, usual));
+
+            drop(restore);
+            assert_eq!(output(&app), Some(app.output.clone()), "the test left its choice behind");
+            drop(player);
+            assert!(assign(&app, None).is_err(), "an app that has ended was set");
+            assert_eq!(output(&app), None);
             failed
         }
 
@@ -591,10 +575,6 @@ mod real {
                 let wrong = measure("RIG, alone", &[Player::on(&output.id)], output);
                 assert!(wrong.is_empty(), "TEST RIG, not the feature: {wrong:#?}");
             }
-            let mut together = Vec::new();
-            for (n, one) in outputs.iter().enumerate() {
-                together.extend(outputs[n + 1..].iter().filter(|two| play_together(one, two)).map(|two| [*one, *two]));
-            }
 
             let players = KINDS.map(Player::start);
             let wrong = measure("every way to play", &players, usual);
@@ -614,17 +594,10 @@ mod real {
             assert!(after < before + 20, "reading the apps leaks handles");
             drop(players);
 
-            let partner = together.iter().find(|pair| pair.contains(&usual)).map(|[one, two]| if *one == usual { *two } else { *one });
+            // one at a time, because the two outputs of the virtual sound card cannot play at once;
             // everything is measured before a failure ends the test
-            let failed: Vec<String> = if let Some(other) = partner {
-                println!("RESULT RIG: {} and {} are independent, so all play at once", usual.name, other.name);
-                follow(&KINDS, usual, other)
-            } else {
-                println!("RESULT RIG: no output can play next to {}, so one program plays at a time", usual.name);
-                println!("  and what is said about sound that is already playing proves nothing");
-                let other = *outputs.iter().find(|d| !d.current).expect("TEST RIG: this needs two outputs");
-                KINDS.iter().flat_map(|kind| follow(&[kind], usual, other)).collect()
-            };
+            let other = *outputs.iter().find(|d| !d.current).expect("TEST RIG: this needs two outputs");
+            let failed: Vec<String> = KINDS.iter().flat_map(|kind| follow(kind, usual, other)).collect();
             assert!(failed.is_empty(), "these have to work: {failed:#?}");
         }
     }
