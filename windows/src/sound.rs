@@ -1,8 +1,8 @@
 //! The sound devices and playing apps Windows knows, and switching between devices.
 #[cfg(feature = "demo")]
-pub use demo::{Sound, apps, assign, switch};
+pub use demo::{Sound, apps, assign, output, switch};
 #[cfg(not(feature = "demo"))]
-pub use real::{Sound, apps, assign, switch};
+pub use real::{Sound, apps, assign, output, switch};
 
 #[cfg(not(feature = "demo"))]
 mod real {
@@ -181,6 +181,15 @@ mod real {
         unpack(&id.to_string())
     }
 
+    /// The output an app has now, for after a failure. None if the app has ended.
+    pub fn output(app: &App) -> Option<Option<String>> {
+        let policy = policy()?;
+        let same = programs().into_iter().filter(|(_, program, _)| program.key() == app.key);
+        let mut found = same.map(|(process, _held, _)| choice(&policy, process, eMultimedia)).peekable();
+        found.peek()?;
+        Some(found.flatten().next())
+    }
+
     /// Gives an app its own output, or with none lets it follow the computer again. It fails unless
     /// Windows takes that for calls too, or a chat app could go on in the wrong place unnoticed.
     pub fn assign(app: &App, output: Option<&str>) -> Result<()> {
@@ -190,7 +199,8 @@ mod real {
         // the program is held until it is set, so its process cannot become another one meanwhile
         for (process, _held, _) in programs().into_iter().filter(|(_, program, _)| program.key() == app.key) {
             let set = |role| unsafe { policy.set_persisted_default_endpoint(process, eRender, role, std::mem::transmute_copy(&id)).ok() };
-            let done = [eConsole, eMultimedia, eCommunications].into_iter().try_for_each(set);
+            // the one the window shows goes first: if it fails, nothing has changed
+            let done = [eMultimedia, eConsole, eCommunications].into_iter().try_for_each(set);
             // one process that ends just now does not matter: the choice is kept by file
             if result.is_err() {
                 result = done;
@@ -292,8 +302,11 @@ mod real {
         }
     }
 
-    /// Reads and frees a text Windows made.
+    /// Reads and frees a text Windows made. It can be missing even when Windows reports success.
     unsafe fn take(text: PWSTR) -> String {
+        if text.is_null() {
+            return String::new();
+        }
         unsafe {
             let read = text.to_string().unwrap_or_default();
             CoTaskMemFree(Some(text.0 as _));
@@ -357,7 +370,8 @@ mod real {
         use super::*;
         use std::process::{Child, Command};
         use std::time::{Duration, Instant};
-        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
         fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
             let start = Instant::now();
@@ -429,6 +443,28 @@ mod real {
         }
 
         #[test]
+        fn a_missing_text_is_empty() {
+            assert_eq!(unsafe { take(PWSTR::null()) }, "");
+        }
+
+        /// How many handles this process has open.
+        fn handles() -> u32 {
+            let mut count = 0;
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.unwrap();
+            count
+        }
+
+        /// Reads the apps as the window does, on a thread that ends with it.
+        fn read_on_a_thread() {
+            let read = || unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+                assert!(!apps().is_empty());
+                CoUninitialize();
+            };
+            std::thread::spawn(read).join().unwrap();
+        }
+
+        #[test]
         #[ignore = "changes the sound settings, and needs sound devices"]
         fn switches_real_sound() {
             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
@@ -467,6 +503,15 @@ mod real {
             println!("reading the apps takes {} ms: {all:?}", start.elapsed().as_millis());
             let app = all.into_iter().find(|app| app.key.ends_with("\\powershell.exe")).expect("the player is not among the apps");
             assert!(app.name.starts_with("Windows PowerShell"));
+
+            // Windows opens some for itself the first times
+            (0..5).for_each(|_| read_on_a_thread());
+            let before = handles();
+            (0..50).for_each(|_| read_on_a_thread());
+            let after = handles();
+            println!("handles before and after reading the apps 50 times: {before}, {after}");
+            assert!(after < before + 20, "reading the apps leaks handles");
+
             let find = || apps().into_iter().filter(|other| other.key == app.key).collect::<Vec<_>>();
             let restore = After(|| println!("back to {:?}: {:?}", app.output, assign(&app, app.output.as_deref())));
 
@@ -475,6 +520,7 @@ mod real {
             assign(&app, Some(chosen)).unwrap();
             assert_eq!(choices(process), [Some(chosen.clone()), Some(chosen.clone()), Some(chosen.clone())]);
             assert_eq!(find()[0].output.as_ref(), Some(chosen));
+            assert_eq!(output(&app), Some(Some(chosen.clone())));
             if other.is_some() {
                 wait("its sound moves to the chosen output", || plays_on(&sound, chosen, process).then_some(()));
                 let later = Player::start();
@@ -496,13 +542,14 @@ mod real {
             drop(restore);
             drop(player);
             assert!(assign(&app, None).is_err(), "an app that has ended was set");
+            assert_eq!(output(&app), None);
         }
     }
 }
 
 /// Made-up devices and apps. Switching only moves "in use" or the app's speaker. With
-/// AUDIO_SWITCH_DEMO=awkward there are many apps with long names, and none can be set; with
-/// AUDIO_SWITCH_DEMO=slow it takes three seconds to find the apps.
+/// AUDIO_SWITCH_DEMO=awkward there are many apps with long names, and none can be set, except
+/// Chrome, which is only partly set; with AUDIO_SWITCH_DEMO=slow it takes three seconds to find the apps.
 #[cfg(feature = "demo")]
 mod demo {
     use crate::{App, Device, Side};
@@ -565,12 +612,17 @@ mod demo {
     }
 
     pub fn assign(app: &App, output: Option<&str>) -> Result<()> {
-        if is("awkward") {
+        if is("awkward") && app.key != "Chrome" {
             return Err(E_FAIL.into());
         }
         let mut apps = APPS.lock().unwrap_or_else(PoisonError::into_inner);
         apps.iter_mut().filter(|a| a.key == app.key).for_each(|a| a.output = output.map(Into::into));
-        Ok(())
+        if is("awkward") { Err(E_FAIL.into()) } else { Ok(()) }
+    }
+
+    pub fn output(app: &App) -> Option<Option<String>> {
+        let apps = APPS.lock().unwrap_or_else(PoisonError::into_inner);
+        apps.iter().find(|a| a.key == app.key).map(|a| a.output.clone())
     }
 
     pub fn switch(id: &str) -> Result<()> {

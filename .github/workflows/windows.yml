@@ -362,24 +362,29 @@ jobs:
           $window = Open-Picker
           Send-Key $window "Down"
           Assert-NoApps
-          Assert-Rows $window "Output" "Microphone Array, Input, in use"
+          Assert-Rows $window "Output" "Television, Output, muted"
           $rect = New-Object Win+Rect
           [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
           Save-Picture $window "slow-before"
           Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps did not come"
           Start-Sleep -Milliseconds 300
-          Assert-Rows $window "Output" "Microphone Array, Input, in use" "Chrome, App, set to Default"
+          Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
           $later = New-Object Win+Rect
           [Win]::GetWindowRect($window, [ref]$later) | Out-Null
           if ($later.Left -ne $rect.Left -or $later.Top -ne $rect.Top -or $later.Bottom -le $rect.Bottom) { throw "The window did not grow downwards" }
           Save-Picture $window "slow-after"
           Close-Picker $window
           $window = Open-Picker
+          $clock = [Diagnostics.Stopwatch]::StartNew()
           Assert-NoApps
           Send-Key $window "Return"
           Wait-Closed
           $window = Open-Picker
           Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
+          # by now the read for the closed window has ended; this one has to wait for its own
+          Start-Sleep -Milliseconds ([math]::Max(0, 3300 - $clock.ElapsedMilliseconds))
+          Assert-NoApps
+          Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps were not read again"
           Close-Picker $window
           Stop-App
 
@@ -396,6 +401,14 @@ jobs:
           Send-Key $window "Return"
           if ([Win]::Find($none, "AudioSwitchPicker") -eq $none) { throw "The window closed although the choice failed" }
           Save-Picture $window "awkward-failed"
+          Close-Picker $window
+          # partly set: the row has to show what Windows now has
+          $window = Open-Picker
+          Show-Speakers $window "chrome"
+          Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
+          Send-Key $window "Return"
+          Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, in use, volume 64%" "Default"
+          Save-Picture $window "awkward-partly"
           Close-Picker $window
           Stop-App
           if ($wrong.Count) { throw ($wrong -join "`n") }

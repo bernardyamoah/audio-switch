@@ -43,6 +43,8 @@ struct App {
     light: Cell<bool>,
     /// Whether the apps are being read.
     reading: Cell<bool>,
+    /// Whether a window opened while an earlier one's apps were still being read.
+    again: Cell<bool>,
     /// How many there were last time.
     apps: Cell<usize>,
 }
@@ -121,6 +123,7 @@ fn start() -> Result<&'static App> {
             icon: Cell::new(tray_icon(light)),
             light: Cell::new(light),
             reading: Cell::new(false),
+            again: Cell::new(false),
             apps: Cell::new(0),
         }));
         APP.set(Some(app));
@@ -169,6 +172,7 @@ impl App {
     /// One at a time, so that stuck ones cannot pile up.
     fn read_apps(&self) {
         if self.reading.replace(true) {
+            self.again.set(true);
             return;
         }
         let window = self.window.0 as isize;
@@ -278,8 +282,14 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
             if let Some(apps) = found {
                 app.reading.set(false);
                 app.apps.set(apps.len());
+                let again = app.again.take();
                 if let Some(picker) = picker() {
-                    picker.show_apps(apps);
+                    // these were read for a window that has closed, and can be out of date
+                    if again {
+                        app.read_apps();
+                    } else {
+                        picker.show_apps(apps);
+                    }
                 }
             }
         }
@@ -766,7 +776,19 @@ impl Picker {
             if result.is_ok() {
                 return self.close();
             }
-            let problem = format!("Could not switch to {}.", device.map_or("Default".into(), |d| d.name));
+            let (id, name) = device.map_or((None, "Default".into()), |d| (Some(d.id), d.name));
+            let now = sound::output(&app);
+            let problem = if now.as_ref() == Some(&id) {
+                format!("Only part of the sound switched to {name}.")
+            } else {
+                format!("Could not switch to {name}.")
+            };
+            if let Some(now) = now {
+                self.list
+                    .borrow_mut()
+                    .change(|list| list.apps.iter_mut().filter(|a| a.key == app.key).for_each(|a| a.output = now.clone()));
+                self.fill();
+            }
             self.speak(&problem);
             self.problem.replace(Some(problem));
             let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
