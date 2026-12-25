@@ -45,7 +45,7 @@ jobs:
       - name: Run both and take pictures
         run: |
           $ErrorActionPreference = "Stop"
-          Add-Type -AssemblyName System.Drawing
+          Add-Type -AssemblyName System.Drawing, UIAutomationClient
           Add-Type @'
           using System;
           using System.Runtime.InteropServices;
@@ -89,6 +89,21 @@ jobs:
               $canvas.Dispose()
               $picture.Dispose()
           }
+          # the theme once drew the hint too dark to read
+          function Test-Hint([string]$name) {
+              $picture = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/$name.png"
+              $brightest = 0
+              # inside the search field, right of the caret; the picture has a margin of 20
+              foreach ($x in 45..220) {
+                  foreach ($y in 36..59) {
+                      $pixel = $picture.GetPixel($x, $y)
+                      $brightest = [math]::Max($brightest, ($pixel.R + $pixel.G + $pixel.B) / 3)
+                  }
+              }
+              $picture.Dispose()
+              "{0}: brightest pixel of the hint {1:N0}" -f $name, $brightest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              if ($brightest -lt 150) { throw "The search hint is too dark" }
+          }
           function Write-Use([string]$when) {
               $app.Refresh()
               "{0}, {1}: working set {2:N1} MB, private {3:N1} MB" -f $name, $when, ($app.WorkingSet64 / 1MB), ($app.PrivateMemorySize64 / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
@@ -122,6 +137,11 @@ jobs:
                   Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
                   $window = Open-Picker
                   Save-Picture $window "$name-$look"
+                  if ("$name-$look" -eq "demo-dark") {
+                      Test-Hint "demo-dark"
+                      $field = [Windows.Automation.AutomationElement]::FromHandle([Win]::Find($window, "Edit")).Current.Name
+                      if ($field -ne "Search sound devices") { throw "A screen reader would call the search field '$field'" }
+                  }
                   if ($look -eq "dark") { Write-Use "open" }
                   Close-Picker $window
               }

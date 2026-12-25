@@ -279,7 +279,7 @@ struct Picker {
     list: RefCell<List>,
     paint: Paint,
     back: Owned<HBRUSH>,
-    _font: Owned<HFONT>,
+    font: Owned<HFONT>,
     dpi: u32,
     hotkey: bool,
     /// Windows 10 gives the window no edge of its own.
@@ -287,6 +287,8 @@ struct Picker {
     // the pointer may already rest where the window opens; only a moved one picks a row
     pointer: Cell<POINT>,
     pressed: Cell<bool>,
+    /// An input method shows its text over the empty search field.
+    composing: Cell<bool>,
     action_left: Cell<f32>,
 }
 
@@ -313,8 +315,7 @@ impl Picker {
 
             let dark = !is_light(w!("AppsUseLightTheme"));
             let paint = Paint::new(dpi as f32, dark, D2D1_ALPHA_MODE_IGNORE)?;
-            // GDI wants the bytes the other way round
-            let back = Owned::new(CreateSolidBrush(COLORREF(paint.back().0.swap_bytes() >> 8)));
+            let back = Owned::new(CreateSolidBrush(gdi(paint.back())));
             let font = Owned::new(CreateFontW(
                 -px(17.0),
                 0,
@@ -394,21 +395,22 @@ impl Picker {
                 list: RefCell::new(list),
                 paint,
                 back,
-                _font: font,
+                font,
                 dpi,
                 hotkey: app.hotkey,
                 edged,
                 pointer: Cell::new(pointer),
                 pressed: Cell::new(false),
+                composing: Cell::new(false),
                 action_left: Cell::new(f32::MAX),
             });
             PICKER.set(Some(picker.clone()));
 
-            send(edit, WM_SETFONT, picker._font.0 as usize, 0);
+            send(edit, WM_SETFONT, picker.font.0 as usize, 0);
             send(edit, EM_SETLIMITTEXT, 200, 0);
-            send(edit, EM_SETCUEBANNER, 1, w!("Search sound devices\u{2026}").0 as isize);
+            // so typed text and the hint start at the same place
+            send(edit, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
             if dark {
-                let _ = SetWindowTheme(edit, w!("DarkMode_CFD"), None);
                 let _ = SetWindowTheme(rows, w!("DarkMode_Explorer"), None);
             }
             let _ = SetWindowSubclass(edit, Some(child_proc), EDIT, 0);
@@ -483,9 +485,39 @@ impl Picker {
     fn search(&self) {
         let mut text = [0u16; 256];
         let length = unsafe { GetWindowTextW(self.edit, &mut text) } as usize;
+        if self.list.borrow().search.is_empty() != (length == 0) {
+            self.redraw_search();
+        }
         self.list.borrow_mut().filter(String::from_utf16_lossy(&text[..length]));
         self.fill();
         self.announce();
+    }
+
+    fn redraw_search(&self) {
+        let _ = unsafe { InvalidateRect(Some(self.edit), None, true) };
+    }
+
+    /// The control's own hint (EM_SETCUEBANNER) stays dark grey in the dark theme, too faint to read.
+    fn draw_hint(&self) {
+        unsafe {
+            if self.composing.get() || GetWindowTextLengthW(self.edit) > 0 {
+                return;
+            }
+            let mut place = RECT::default();
+            send(self.edit, EM_GETRECT, 0, &mut place as *mut RECT as isize);
+            // the caret inverts what is under it, so it must be away while that changes
+            let hidden = HideCaret(Some(self.edit)).is_ok();
+            let dc = GetDC(Some(self.edit));
+            let old = SelectObject(dc, (*self.font).into());
+            SetTextColor(dc, gdi(self.paint.soft()));
+            SetBkColor(dc, gdi(self.paint.back()));
+            let _ = TextOutW(dc, place.left, place.top, w!("Search sound devices\u{2026}").as_wide());
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.edit), dc);
+            if hidden {
+                let _ = ShowCaret(Some(self.edit));
+            }
+        }
     }
 
     fn refresh(&self) {
@@ -710,8 +742,8 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_CTLCOLOREDIT => unsafe {
             let dc = HDC(w.0 as _);
-            SetTextColor(dc, COLORREF(picker.paint.front().0.swap_bytes() >> 8));
-            SetBkColor(dc, COLORREF(picker.paint.back().0.swap_bytes() >> 8));
+            SetTextColor(dc, gdi(picker.paint.front()));
+            SetBkColor(dc, gdi(picker.paint.back()));
             return LRESULT(picker.back.0 as isize);
         },
         WM_COMMAND if l.0 == picker.edit.0 as isize && (w.0 >> 16) as u32 == EN_CHANGE => picker.search(),
@@ -744,6 +776,17 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
             (EDIT, WM_KEYDOWN) if picker.key(w.0 as u16, l) => return LRESULT(0),
             // the characters of Tab, Return and Esc, which would only beep
             (EDIT, WM_CHAR) if matches!(w.0, 9 | 13 | 27) => return LRESULT(0),
+            (EDIT, WM_PAINT) => {
+                let result = unsafe { DefSubclassProc(window, message, w, l) };
+                picker.draw_hint();
+                return result;
+            }
+            (EDIT, WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION) => {
+                picker.composing.set(message == WM_IME_STARTCOMPOSITION);
+                picker.redraw_search();
+            }
+            // the control may draw its line again without a WM_PAINT
+            (EDIT, WM_SETFOCUS) => picker.redraw_search(),
             // the rows paint themselves, so only what is below them is cleared
             (LIST, WM_ERASEBKGND) => unsafe {
                 let mut below = RECT::default();
@@ -799,6 +842,11 @@ struct Paint {
 fn colour((hex, solid): Colour) -> D2D1_COLOR_F {
     let part = |shift: u32| (hex >> shift & 255) as f32 / 255.0;
     D2D1_COLOR_F { r: part(16), g: part(8), b: part(0), a: solid }
+}
+
+/// GDI wants the bytes the other way round.
+fn gdi((hex, _): Colour) -> COLORREF {
+    COLORREF(hex.swap_bytes() >> 8)
 }
 
 // the point type itself is in a crate this one does not depend on, so it comes inside a shape
