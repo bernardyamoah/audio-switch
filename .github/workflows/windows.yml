@@ -45,16 +45,60 @@ jobs:
       - name: Run both and take pictures
         run: |
           $ErrorActionPreference = "Stop"
-          Add-Type -AssemblyName System.Drawing, UIAutomationClient
+          Add-Type -AssemblyName System.Drawing
           Add-Type @'
           using System;
           using System.Runtime.InteropServices;
+          // only the last method of each is called; the ones before it hold its place in the table
+          [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          interface IUIAutomation {
+              void CompareElements();
+              void CompareRuntimeIds();
+              void GetRootElement();
+              IUIAutomationElement ElementFromHandle(IntPtr window);
+          }
+          [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          interface IUIAutomationElement {
+              void SetFocus();
+              void GetRuntimeId();
+              void FindFirst();
+              void FindAll();
+              void FindFirstBuildCache();
+              void FindAllBuildCache();
+              void BuildUpdatedCache();
+              [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int property);
+          }
+          [ComImport, Guid("ff48dba4-60ef-4201-aa87-54103eef594e")]
+          class CUIAutomation {}
+          // the older interface, with the four methods of IDispatch first
+          [ComImport, Guid("618736e0-3c3d-11cf-810c-00aa00389b71"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+          interface IAccessible {
+              void GetTypeInfoCount();
+              void GetTypeInfo();
+              void GetIDsOfNames();
+              void Invoke();
+              void GetParent();
+              void GetChildCount();
+              void GetChild();
+              [return: MarshalAs(UnmanagedType.BStr)] string GetName([MarshalAs(UnmanagedType.Struct)] object child);
+          }
           public static class Win {
               public struct Rect { public int Left, Top, Right, Bottom; }
               [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
               [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
               [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
               [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint kind);
+              [DllImport("oleacc.dll", PreserveSig = false)] static extern void AccessibleObjectFromWindow(IntPtr window, uint part, ref Guid id, [MarshalAs(UnmanagedType.Interface)] out IAccessible found);
+              // the native client, as Narrator uses; the managed one sees every plain window as a pane
+              public static object Read(IntPtr window, int property) {
+                  return ((IUIAutomation)new CUIAutomation()).ElementFromHandle(window).GetCurrentPropertyValue(property);
+              }
+              public static string OldName(IntPtr window) {
+                  Guid id = typeof(IAccessible).GUID;
+                  IAccessible found;
+                  AccessibleObjectFromWindow(window, 0xFFFFFFFC, ref id, out found);
+                  return found.GetName(0);
+              }
               public static IntPtr Find(IntPtr parent, string name) { return FindWindowEx(parent, IntPtr.Zero, name, null); }
           }
           '@
@@ -104,14 +148,21 @@ jobs:
               "{0}: brightest pixel of the hint {1:N0}" -f $name, $brightest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
               if ($brightest -lt 150) { throw "The search hint is too dark" }
           }
-          function Test-Name($window, [string]$class, [string]$type, [string]$name) {
+          # collected, so a wrong name does not hide the steps after it
+          $wrong = [Collections.Generic.List[string]]::new()
+          function Test-Name($window, [string]$class, [int]$type, [string]$name) {
               $control = [Win]::Find($window, $class)
-              if ($control -eq $none) { throw "The window has no $class" }
-              $found = [Windows.Automation.AutomationElement]::FromHandle($control).Current
-              $foundType = $found.ControlType.ProgrammaticName
-              if ($foundType -ne $type) { throw "Expected $type for the $class, but found $foundType, named '$($found.Name)'" }
-              if ($found.Name -ne $name) { throw "A screen reader would call the $class ($foundType) '$($found.Name)', not '$name'" }
-              "The {0} ({1}) is named '{2}'" -f $class, $foundType, $found.Name | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              try { $old = [Win]::OldName($control) } catch { $old = "error: $_" }
+              try {
+                  $foundType = [Win]::Read($control, 30003)
+                  $found = [Win]::Read($control, 30005)
+              } catch {
+                  $wrong.Add("UI Automation could not read the ${class}: $_; MSAA name '$old'")
+                  return
+              }
+              $line = "$class (window $control): UI Automation type $foundType, name '$found'; MSAA name '$old'"
+              $line | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              if ($foundType -ne $type -or $found -ne $name) { $wrong.Add("$line; expected type $type, name '$name'") }
           }
           function Write-Use([string]$when) {
               $app.Refresh()
@@ -148,8 +199,8 @@ jobs:
                   Save-Picture $window "$name-$look"
                   if ("$name-$look" -eq "demo-dark") {
                       Test-Hint "demo-dark"
-                      Test-Name $window "Edit" "ControlType.Edit" "Search sound devices"
-                      Test-Name $window "ListBox" "ControlType.List" "Sound devices"
+                      Test-Name $window "Edit" 50004 "Search sound devices"
+                      Test-Name $window "ListBox" 50008 "Sound devices"
                   }
                   if ($look -eq "dark") { Write-Use "open" }
                   Close-Picker $window
@@ -183,6 +234,7 @@ jobs:
               if (-not $app.WaitForExit(5000)) { throw "It did not quit" }
               if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
           }
+          if ($wrong.Count) { throw ($wrong -join "`n") }
 
       - uses: actions/upload-artifact@v7
         if: always()
