@@ -177,6 +177,8 @@ impl App {
 }
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Undocumented: Task Manager and Settings keep their own switch here. An odd first byte means off.
+const APPROVED: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const RUN_NAME: PCWSTR = w!("Audio Switch");
 
 fn start_command() -> Option<Vec<u16>> {
@@ -191,7 +193,16 @@ fn starts_with_windows() -> bool {
     let mut size = size_of_val(&text) as u32;
     let read =
         unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, RUN_NAME, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as _), Some(&mut size)) };
-    read.is_ok() && start_command().is_some_and(|command| text.starts_with(&command))
+    read.is_ok() && start_command().is_some_and(|command| text.starts_with(&command)) && !turned_off_in_windows()
+}
+
+fn turned_off_in_windows() -> bool {
+    let mut state = [0u8; 64];
+    let mut size = state.len() as u32;
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, APPROVED, RUN_NAME, RRF_RT_REG_BINARY, None, Some(state.as_mut_ptr() as _), Some(&mut size))
+    };
+    read.is_ok() && state[0] & 1 == 1
 }
 
 fn set_start_with_windows(on: bool) -> Result<()> {
@@ -200,7 +211,11 @@ fn set_start_with_windows(on: bool) -> Result<()> {
             return RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, RUN_NAME).ok();
         }
         let command = start_command().ok_or(E_FAIL)?;
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, RUN_NAME, REG_SZ.0, Some(command.as_ptr() as _), size_of_val(&command[..]) as u32).ok()
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN, RUN_NAME, REG_SZ.0, Some(command.as_ptr() as _), size_of_val(&command[..]) as u32).ok()?;
+        match RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, RUN_NAME) {
+            ERROR_FILE_NOT_FOUND => Ok(()),
+            result => result.ok(),
+        }
     }
 }
 
@@ -407,6 +422,7 @@ impl Picker {
             let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
             let _ = set(DWMWA_CLOAK, 0);
             let _ = SetForegroundWindow(window);
+            picker.announce();
             Ok(())
         }
     }
@@ -446,7 +462,9 @@ impl Picker {
 
     // the search field keeps the focus, so a screen reader has to be told
     fn announce(&self) {
-        let text = self.list.borrow().current().map_or("No match".into(), |d| d.label());
+        // with no device to choose, the first row says why
+        let chosen = self.list.borrow().chosen.unwrap_or(0);
+        let text = BSTR::from_wide(&self.label(chosen));
         unsafe {
             if UiaClientsAreListening().as_bool()
                 && let Ok(provider) = UiaHostProviderFromHwnd(self.edit)
@@ -455,7 +473,7 @@ impl Picker {
                     &provider,
                     NotificationKind_Other,
                     NotificationProcessing_MostRecent,
-                    &BSTR::from(text),
+                    &text,
                     &BSTR::from("highlight"),
                 );
             }
@@ -479,8 +497,14 @@ impl Picker {
             return;
         }
         if !new.iter().map(|d| &d.id).eq(old.iter().map(|d| &d.id)) {
+            let chosen = || self.list.borrow().current().map(|d| d.id.clone());
+            let before = chosen();
             self.list.borrow_mut().replace(new);
-            return self.fill();
+            self.fill();
+            if chosen() != before {
+                self.announce();
+            }
+            return;
         }
         let mut list = self.list.borrow_mut();
         let changed: Vec<usize> =

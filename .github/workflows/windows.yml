@@ -2,9 +2,9 @@ name: Windows
 
 on:
   push:
-    paths: ["windows/**"]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
   pull_request:
-    paths: ["windows/**"]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -94,6 +94,17 @@ jobs:
               "{0}, {1}: working set {2:N1} MB, private {3:N1} MB" -f $name, $when, ($app.WorkingSet64 / 1MB), ($app.PrivateMemorySize64 / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           }
 
+          function Get-Held {
+              Start-Sleep 2
+              $app.Refresh()
+              [pscustomobject]@{
+                  Drawing = [Win]::GetGuiResources($app.Handle, 0)
+                  Windows = [Win]::GetGuiResources($app.Handle, 1)
+                  Handles = $app.HandleCount
+                  PrivateMB = [math]::Round($app.PrivateMemorySize64 / 1MB, 1)
+              }
+          }
+
           $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
           if (-not (Test-Path $theme)) { New-Item $theme -Force | Out-Null }
 
@@ -123,12 +134,16 @@ jobs:
                   Close-Picker $window
               }
 
-              $before = [Win]::GetGuiResources($app.Handle, 0)
+              $before = Get-Held
               foreach ($n in 1..10) { Close-Picker (Open-Picker) }
-              $after = [Win]::GetGuiResources($app.Handle, 0)
-              if ($after -gt $before + 5) { throw "Drawing objects leak: $before, then $after" }
+              $after = Get-Held
+              # Windows itself keeps a few between openings; one leaked at each opening goes past these
+              $slack = @{ Drawing = 5; Windows = 5; Handles = 9; PrivateMB = 3 }
+              foreach ($kind in $slack.Keys) {
+                  "{0}, {1} before and after 10 openings: {2}, {3}" -f $name, $kind, $before.$kind, $after.$kind | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if ($after.$kind -gt $before.$kind + $slack[$kind]) { throw "Leak in ${kind}: $($before.$kind), then $($after.$kind)" }
+              }
 
-              Start-Sleep 2
               Write-Use "hidden again"
               $start = $app.TotalProcessorTime
               Start-Sleep 10
