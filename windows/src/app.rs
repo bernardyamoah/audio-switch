@@ -10,7 +10,7 @@ use windows::Win32::{
     System::{Com::*, LibraryLoader::GetModuleHandleW, Registry::*, Threading::CreateMutexW},
     UI::{Accessibility::*, Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-use windows::core::{BSTR, HSTRING, Owned, PCWSTR, Result, w};
+use windows::core::{BSTR, GUID, HSTRING, Owned, PCWSTR, Result, w};
 
 // all in 96ths of an inch, as on the Mac
 const WIDTH: f32 = 640.0;
@@ -28,6 +28,8 @@ const OPEN: u32 = WM_APP + 2;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EDIT: usize = 1;
 const LIST: usize = 2;
+/// A control's name, for older screen readers and then for UI Automation, which Narrator uses.
+const NAME: [GUID; 2] = [PROPID_ACC_NAME, Name_Property_GUID];
 
 struct App {
     window: HWND,
@@ -275,6 +277,8 @@ struct Picker {
     window: HWND,
     edit: HWND,
     rows: HWND,
+    /// Holds the names of the two controls.
+    names: Option<IAccPropServices>,
     sound: RefCell<Sound>,
     list: RefCell<List>,
     paint: Paint,
@@ -366,11 +370,8 @@ impl Picker {
             };
             let visible = WS_VISIBLE.0 as i32;
             let children = || -> Result<(HWND, HWND)> {
-                // a hidden label just before a control is what a screen reader calls it
-                child(0, w!("STATIC"), w!("Search sound devices"), 0, 0, 0, 0, 0)?;
                 let edit =
                     child(EDIT, w!("EDIT"), PCWSTR::null(), visible | ES_AUTOHSCROLL, px(18.0), px(16.0), width - 2 * px(18.0), px(24.0))?;
-                child(0, w!("STATIC"), w!("Sound devices"), 0, 0, 0, 0, 0)?;
                 let style = visible | WS_VSCROLL.0 as i32 | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT;
                 let rows = child(LIST, w!("LISTBOX"), PCWSTR::null(), style, edge, top, width - 2 * edge, height - top - edge - px(BAR))?;
                 Ok((edit, rows))
@@ -391,6 +392,8 @@ impl Picker {
                 window,
                 edit,
                 rows,
+                // without it the controls have no names, but still work
+                names: CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER).ok(),
                 sound: RefCell::new(sound),
                 list: RefCell::new(list),
                 paint,
@@ -406,6 +409,13 @@ impl Picker {
             });
             PICKER.set(Some(picker.clone()));
 
+            if let Some(names) = &picker.names {
+                for (control, name) in [(edit, w!("Search sound devices")), (rows, w!("Sound devices"))] {
+                    for property in NAME {
+                        let _ = names.SetHwndPropStr(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, property, name);
+                    }
+                }
+            }
             send(edit, WM_SETFONT, picker.font.0 as usize, 0);
             send(edit, EM_SETLIMITTEXT, 200, 0);
             // so typed text and the hint start at the same place
@@ -755,6 +765,14 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
             let on_action = y >= client.bottom - pixels(BAR, picker.dpi) && x >= pixels(picker.action_left.get(), picker.dpi);
             if picker.pressed.take() && on_action {
                 picker.confirm();
+            }
+        }
+        // the names have to go while the controls still exist
+        WM_DESTROY => {
+            for control in [picker.edit, picker.rows] {
+                if let Some(names) = &picker.names {
+                    let _ = unsafe { names.ClearHwndProps(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, &NAME) };
+                }
             }
         }
         WM_NCDESTROY => {

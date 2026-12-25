@@ -104,6 +104,15 @@ jobs:
               "{0}: brightest pixel of the hint {1:N0}" -f $name, $brightest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
               if ($brightest -lt 150) { throw "The search hint is too dark" }
           }
+          function Test-Name($window, [string]$class, [string]$type, [string]$name) {
+              $control = [Win]::Find($window, $class)
+              if ($control -eq $none) { throw "The window has no $class" }
+              $found = [Windows.Automation.AutomationElement]::FromHandle($control).Current
+              $foundType = $found.ControlType.ProgrammaticName
+              if ($foundType -ne $type) { throw "Expected $type for the $class, but found $foundType, named '$($found.Name)'" }
+              if ($found.Name -ne $name) { throw "A screen reader would call the $class ($foundType) '$($found.Name)', not '$name'" }
+              "The {0} ({1}) is named '{2}'" -f $class, $foundType, $found.Name | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          }
           function Write-Use([string]$when) {
               $app.Refresh()
               "{0}, {1}: working set {2:N1} MB, private {3:N1} MB" -f $name, $when, ($app.WorkingSet64 / 1MB), ($app.PrivateMemorySize64 / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
@@ -139,8 +148,8 @@ jobs:
                   Save-Picture $window "$name-$look"
                   if ("$name-$look" -eq "demo-dark") {
                       Test-Hint "demo-dark"
-                      $field = [Windows.Automation.AutomationElement]::FromHandle([Win]::Find($window, "Edit")).Current.Name
-                      if ($field -ne "Search sound devices") { throw "A screen reader would call the search field '$field'" }
+                      Test-Name $window "Edit" "ControlType.Edit" "Search sound devices"
+                      Test-Name $window "ListBox" "ControlType.List" "Sound devices"
                   }
                   if ($look -eq "dark") { Write-Use "open" }
                   Close-Picker $window
