@@ -19,7 +19,7 @@ It makes no network requests and keeps no log. The only thing it can save is the
 
 ## One app on its own speaker
 
-Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to. An app without an icon of its own shows a small window.
+This part is a beta. Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to. An app without an icon of its own shows a small window.
 
 1. Choose the app and press Return.
 2. Choose a speaker and press Return. Default makes the app follow the computer again.
@@ -55,6 +55,8 @@ It was written without a Windows computer. These need a try on a real one:
 
 - real speakers, headphones and Bluetooth, since the tests only have a virtual sound card
 - giving Chrome, Spotify, a game or a Store app its own speaker
+- two apps playing on two speakers at the same time
+- a program that runs from a network drive
 - unplugging a device while the window is open
 - screens with different scaling
 - typing with an input method, such as Japanese

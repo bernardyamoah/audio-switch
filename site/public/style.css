@@ -104,13 +104,13 @@ html:not(.on-windows) .for-windows, .on-windows .for-mac, .on-other .for-mac {
 /* the grain hides the steps between the few dark shades */
 .stage::after { content: ''; background: url(/v2/grain.png) 0 0 / 128px; }
 
-.scene { display: grid; place-items: center; width: 100%; max-width: 640px; height: 374px; }
+.scene { display: grid; place-items: center; width: 100%; max-width: 640px; height: 444px; }
 .scene > * { grid-area: 1 / 1; }
 
 .playing { display: grid; place-items: center; opacity: 0; transform: scale(0.8); filter: blur(4px); transition: opacity 300ms var(--ease-icon), transform 300ms var(--ease-icon), filter 300ms var(--ease-icon); }
 .playing > * { grid-area: 1 / 1; }
 .playing .solar { width: 144px; height: 144px; stroke-width: 1; }
-[data-now='speakers'] [data-device='speakers'], [data-now='headphones'] [data-device='headphones'], [data-now='display'] [data-device='display'] { opacity: 1; transform: none; filter: none; }
+[data-now='speakers'] [data-device='speakers'], [data-now='headphones'] [data-device='headphones'] { opacity: 1; transform: none; filter: none; }
 .playing i { width: 400px; height: 400px; margin: -200px; border: 1.5px solid #fff; border-radius: 50%; opacity: 0; animation: wave 4.2s linear infinite; }
 .playing i:nth-child(2) { animation-delay: -1.4s; }
 .playing i:nth-child(3) { animation-delay: -2.8s; }
@@ -120,6 +120,10 @@ html:not(.on-windows) .for-windows, .on-windows .for-mac, .on-other .for-mac {
   to { transform: scale(1); opacity: 0; }
 }
 .halt i { animation-play-state: paused; }
+/* apps on a speaker of their own, under the one the rest plays on */
+.apart { align-self: end; display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 52px; font-size: 14px; font-weight: 500; }
+.apart span { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px 0 11px; border-radius: 17px; background: #0b0c0fb3; box-shadow: inset 0 0 0 1px #ffffff26; }
+.apart .solar { width: 17px; height: 17px; }
 
 /* the app's own window, with the measures and colours of Sources/Picker.swift and windows/src/app.rs */
 .window {
@@ -168,6 +172,7 @@ html:not(.on-windows) .for-windows, .on-windows .for-mac, .on-other .for-mac {
 .tile { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; color: var(--front); background: var(--veil); }
 .device { flex: 1; min-width: 0; margin-left: -2px; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; font-size: 14px; font-weight: 500; color: var(--front); }
 .level { display: flex; justify-content: flex-end; align-items: center; gap: 5px; width: 60px; }
+.set { max-width: 40%; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
 .none { flex: 1; display: grid; place-items: center; }
 :is(.devices, .none)[hidden] { display: none; }
 .bar { flex: none; display: flex; align-items: center; gap: 8px; height: 41px; padding-inline: 18px 10px; border-top: 1px solid var(--edge); font-size: 12px; background: var(--veil); }
@@ -180,6 +185,11 @@ html:not(.on-windows) .for-windows, .on-windows .for-mac, .on-other .for-mac {
 .windows-look { border-radius: 8px; font-family: 'Segoe UI', Inter, system-ui, sans-serif; background: #171717; }
 .windows-look :is(.side, .use) { font-weight: 600; }
 .windows-look .device { font-weight: 400; }
+.note, .windows-look .bar .win { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 40px; }
+.windows-look .note { white-space: normal; line-height: 15px; }
+.note[hidden], .bar .note:not([hidden]) ~ :is(.mac, .win) { display: none; }
+.bar { white-space: nowrap; }
+.use { flex: none; }
 
 .hint { position: absolute; right: calc(50% + 164px); bottom: 48px; font-size: 14px; color: var(--soft); }
 html:not(.on-phone) .tap, .on-phone .press { display: none; }
@@ -236,7 +246,7 @@ html:not(.on-windows, .on-other) .win, .on-windows .mac, .on-other .mac { displa
 @media (scripting: none) { .pause { display: none; } }
 
 /* below the demo */
-.facts { display: grid; grid-template-columns: repeat(3, 1fr); padding: 0; margin-block: 40px 28px; list-style: none; }
+.facts { display: grid; grid-template-columns: repeat(4, 1fr); padding: 0; margin-block: 40px 28px; list-style: none; }
 .facts li { display: grid; align-content: start; justify-items: center; gap: 12px; padding: 14px 16px; font-size: 15px; font-weight: 500; text-align: center; text-wrap: balance; }
 .facts li + li { border-left: 1px solid var(--line); }
 .facts .solar { filter: drop-shadow(0 0 8px #ffffff4d); }
@@ -355,7 +365,7 @@ footer { display: flex; justify-content: space-between; align-items: center; min
   .btn { height: 48px; }
   .stage { grid-template-columns: 1fr auto; gap: 14px 8px; align-items: center; justify-items: start; margin-inline: -8px; padding: 20px 14px 22px; border-radius: 20px; }
   .stage::before, .stage::after, #light { border-radius: 14px; }
-  .scene { grid-column: 1 / -1; height: 366px; }
+  .scene { grid-column: 1 / -1; height: 434px; }
   .window { box-shadow: 0 0 0 0.5px #000, 0 8px 14px #00000080; }
   #search { height: 53px; }
   .side { height: 28px; }
@@ -363,6 +373,7 @@ footer { display: flex; justify-content: space-between; align-items: center; min
   .device { margin-left: 0; }
   .level { width: auto; }
   .battery { display: none; }
+  .set { max-width: 56%; }
   .hint { position: static; grid-column: 1 / -1; margin-top: 4px; }
   .playing .solar { width: 100px; height: 100px; }
   .playing i { width: 224px; height: 224px; margin: -112px; }
@@ -370,8 +381,10 @@ footer { display: flex; justify-content: space-between; align-items: center; min
   .combo { gap: 6px; }
   kbd { min-width: 46px; height: 48px; padding-inline: 10px; font-size: 15px; border-radius: 11px; }
   .pause { position: relative; inset: auto; margin-right: -8px; }
-  .facts { margin-block: 28px 16px; }
-  .facts li { gap: 10px; padding: 12px 8px; font-size: 13px; line-height: 1.35; }
+  .facts { grid-template-columns: 1fr 1fr; margin-block: 28px 16px; }
+  .facts li:nth-child(3) { border-left: 0; }
+  .facts li:nth-child(n + 3) { border-top: 1px solid var(--line); }
+  .facts li { gap: 10px; padding: 16px 8px; font-size: 13px; line-height: 1.35; }
 }
 @media (max-width: 600px) {
   .sheet { gap: 14px; padding: 16px; }
@@ -388,6 +401,10 @@ footer { display: flex; justify-content: space-between; align-items: center; min
   .box.tall > div { align-items: start; }
   .smart { padding: 18px; }
   .sheet ol { grid-template-columns: 1fr; gap: 2px; }
+}
+/* too narrow for two lines; the status still says it */
+@media (max-width: 389px) {
+  .windows-look .note { position: absolute; clip-path: inset(50%); }
 }
 @media (max-width: 370px) {
   .stage { padding-inline: 12px; }
