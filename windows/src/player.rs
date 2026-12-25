@@ -2,13 +2,13 @@
 //! All but one are this test exe, started again to run `plays`.
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, mpsc};
-use std::time::Duration;
-use std::{env, io, io::Write, thread};
+use std::sync::{Arc, Mutex, Once, mpsc};
+use std::time::{Duration, Instant};
+use std::{env, io, io::BufRead, io::Write, thread};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
-use windows::core::{HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement};
+use windows::core::{Error, HRESULT, HSTRING, Interface, PCWSTR, Ref, Result, implement};
 
 /// WASAPI on the default device. Windows leaves moving such a stream to the program.
 pub const FIXED: &str = "WASAPI";
@@ -18,19 +18,53 @@ pub const FOLLOWS: &str = "WASAPI, opening again when told";
 pub const ROUTED: &str = "WASAPI, routed by Windows";
 /// PlaySound, as the .NET sound player uses it.
 pub const POWERSHELL: &str = "PowerShell";
-/// PowerShell comes last, because it cannot be told to start its sound again.
 pub const KINDS: [&str; 4] = [FIXED, FOLLOWS, ROUTED, POWERSHELL];
 
 const KIND: &str = "AUDIO_SWITCH_PLAYER";
+const OPENED: &str = "@opened";
+const ENDED: &str = "@ended ";
+
+/// The name of an error, since Windows has no text for the ones of sound streams.
+fn name(error: &Error) -> String {
+    let name = match error.code() {
+        AUDCLNT_E_NOT_INITIALIZED => "AUDCLNT_E_NOT_INITIALIZED",
+        AUDCLNT_E_DEVICE_INVALIDATED => "AUDCLNT_E_DEVICE_INVALIDATED",
+        AUDCLNT_E_UNSUPPORTED_FORMAT => "AUDCLNT_E_UNSUPPORTED_FORMAT",
+        AUDCLNT_E_DEVICE_IN_USE => "AUDCLNT_E_DEVICE_IN_USE",
+        AUDCLNT_E_ENDPOINT_CREATE_FAILED => "AUDCLNT_E_ENDPOINT_CREATE_FAILED",
+        AUDCLNT_E_SERVICE_NOT_RUNNING => "AUDCLNT_E_SERVICE_NOT_RUNNING",
+        AUDCLNT_E_RESOURCES_INVALIDATED => "AUDCLNT_E_RESOURCES_INVALIDATED",
+        _ => return error.to_string(),
+    };
+    format!("{name} ({:#010X})", error.code().0)
+}
+
+/// What a player says about its stream.
+#[derive(Default)]
+struct Stream {
+    opened: usize,
+    /// Why it ended, if it did.
+    ended: Option<String>,
+}
 
 /// Plays until it is dropped.
 pub struct Player {
     pub kind: &'static str,
     child: Child,
+    stream: Arc<Mutex<Stream>>,
 }
 
 impl Player {
     pub fn start(kind: &'static str) -> Player {
+        Player::run(kind, kind)
+    }
+
+    /// Plays on one output by its id, whatever the default is.
+    pub fn on(output: &str) -> Player {
+        Player::run("WASAPI, by id", output)
+    }
+
+    fn run(kind: &'static str, how: &str) -> Player {
         let mut command = if kind == POWERSHELL {
             let script = format!("(New-Object Media.SoundPlayer '{}').PlayLooping(); Start-Sleep 300", tone_file());
             let mut command = Command::new("powershell");
@@ -38,19 +72,50 @@ impl Player {
             command
         } else {
             let mut command = Command::new(env::current_exe().unwrap());
-            command.args(["player::plays", "--exact", "--ignored", "--nocapture"]).env(KIND, kind).stdin(Stdio::piped());
+            command.args(["player::plays", "--exact", "--ignored", "--nocapture"]).env(KIND, how).stdin(Stdio::piped());
             command
         };
-        Player { kind, child: command.stdout(Stdio::null()).spawn().unwrap() }
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let stream = Arc::new(Mutex::new(Stream::default()));
+        let (lines, heard) = (io::BufReader::new(child.stdout.take().unwrap()).lines(), stream.clone());
+        thread::spawn(move || {
+            for line in lines.map_while(io::Result::ok) {
+                // the test runner can have written on the same line before
+                if let Some((_, why)) = line.split_once(ENDED) {
+                    heard.lock().unwrap().ended = Some(why.into());
+                } else if line.contains(OPENED) {
+                    let mut stream = heard.lock().unwrap();
+                    stream.opened += 1;
+                    stream.ended = None;
+                }
+            }
+        });
+        Player { kind, child, stream }
     }
 
     pub fn id(&self) -> u32 {
         self.child.id()
     }
 
-    /// Ends its stream and opens a new one, in the same process.
+    /// Why it has no stream any more, if so.
+    pub fn ended(&self) -> Option<String> {
+        self.stream.lock().unwrap().ended.clone()
+    }
+
+    /// Ends its stream and opens a new one in the same process. PowerShell cannot be told to.
     pub fn again(&mut self) {
+        let opened = {
+            let mut stream = self.stream.lock().unwrap();
+            stream.ended = None;
+            stream.opened
+        };
         self.child.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        // or the old stream could be taken for the new one
+        let start = Instant::now();
+        while self.stream.lock().unwrap().opened == opened && self.ended().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "TEST RIG: {} did not start again", self.kind);
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -101,12 +166,15 @@ fn plays() {
         std::process::exit(0);
     });
     let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap() };
-    let watcher: IMMNotificationClient = Watcher { kind: kind.clone(), again: (kind == FOLLOWS).then(|| again.clone()) }.into();
+    let watcher: IMMNotificationClient =
+        Watcher { kind: kind.clone(), again: (kind == FOLLOWS).then(|| again.clone()), last: Mutex::default() }.into();
     unsafe { enumerator.RegisterEndpointNotificationCallback(&watcher).unwrap() };
     loop {
         if let Err(error) = play(&kind, &enumerator, &again) {
             // not opened again by itself, or it would look as if the stream had moved
-            eprintln!("[{kind}] its stream ended: {error}");
+            let why = name(&error);
+            eprintln!("[{kind}] its stream ended: {why}");
+            println!("{ENDED}{why}");
             while !again.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -115,15 +183,19 @@ fn plays() {
     }
 }
 
-/// Plays on a new stream until told to start again.
-fn play(kind: &str, enumerator: &IMMDeviceEnumerator, again: &AtomicBool) -> Result<()> {
+/// A new stream, and how many channels it has.
+fn open(kind: &str, enumerator: &IMMDeviceEnumerator) -> Result<(IAudioClient, usize)> {
     unsafe {
         let client: IAudioClient = if kind == ROUTED {
             routed()?
         } else {
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device = if kind.starts_with('{') {
+                enumerator.GetDevice(&HSTRING::from(kind))?
+            } else {
+                enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?
+            };
             let id = device.GetId()?;
-            eprintln!("[{kind}] opens a stream on its default, {}", id.to_string().unwrap_or_default());
+            eprintln!("[{kind}] opens a stream on {}", id.to_string().unwrap_or_default());
             CoTaskMemFree(Some(id.0 as _));
             device.Activate(CLSCTX_ALL, None)?
         };
@@ -134,9 +206,27 @@ fn play(kind: &str, enumerator: &IMMDeviceEnumerator, again: &AtomicBool) -> Res
         CoTaskMemFree(Some(format as _));
         opened?;
         assert_eq!(bits, 32, "Windows mixes in 32 bit floats");
+        Ok((client, channels))
+    }
+}
+
+/// Plays on a new stream until told to start again.
+fn play(kind: &str, enumerator: &IMMDeviceEnumerator, again: &AtomicBool) -> Result<()> {
+    let start = Instant::now();
+    let (client, channels) = loop {
+        match open(kind, enumerator) {
+            // a device can stay taken for a moment after the last stream on it has ended
+            Err(error) if error.code() == AUDCLNT_E_DEVICE_IN_USE && start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(500));
+            }
+            opened => break opened?,
+        }
+    };
+    unsafe {
         let size = client.GetBufferSize()?;
         let render: IAudioRenderClient = client.GetService()?;
         client.Start()?;
+        println!("{OPENED}");
         let mut sample = 0;
         while !again.load(Ordering::Relaxed) {
             let free = size - client.GetCurrentPadding()?;
@@ -184,12 +274,17 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 struct Watcher {
     kind: String,
     again: Option<Arc<AtomicBool>>,
+    /// Windows tells the same more than once.
+    last: Mutex<String>,
 }
 
 impl IMMNotificationClient_Impl for Watcher_Impl {
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, id: &PCWSTR) -> Result<()> {
         if flow == eRender && role == eConsole {
             let id = if id.is_null() { String::new() } else { unsafe { id.to_string() }.unwrap_or_default() };
+            if std::mem::replace(&mut *self.last.lock().unwrap(), id.clone()) == id {
+                return Ok(());
+            }
             eprintln!("[{}] is told that the default is now {id}", self.kind);
             if let Some(again) = &self.again {
                 again.store(true, Ordering::Relaxed);

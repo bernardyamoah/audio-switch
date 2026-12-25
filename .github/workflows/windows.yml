@@ -439,27 +439,48 @@ jobs:
         with:
           persist-credentials: false
 
-      # only for devcon.exe, Microsoft's tool to add a device
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: LABSN/sound-ci-helpers
-          ref: 19599c3a177e6420c061a473b5aa63d1bc73c925
-          path: helper
-          persist-credentials: false
-
-      - name: Install a virtual sound card
+      - name: Get two virtual sound cards
         run: |
           $ErrorActionPreference = "Stop"
-          $file = "$env:RUNNER_TEMP/cable.zip"
-          Invoke-WebRequest https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip -OutFile $file
-          $hash = (Get-FileHash $file).Hash
-          if ($hash -ne "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90") { throw "The driver has changed: $hash" }
-          Expand-Archive $file "$env:RUNNER_TEMP/cable"
-          & "$env:GITHUB_WORKSPACE/helper/windows/devcon.exe" install "$env:RUNNER_TEMP\cable\vbMmeCable64_win10.inf" VBAudioVACWDM
+          function Get-Driver([string]$name, [string]$address, [string]$known) {
+              $file = "$env:RUNNER_TEMP/$name.zip"
+              Invoke-WebRequest $address -OutFile $file
+              $hash = (Get-FileHash $file).Hash
+              if ($hash -ne $known) { throw "The driver has changed: $hash" }
+              Expand-Archive $file "$env:RUNNER_TEMP/$name"
+          }
+          Get-Driver cable https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90
+          Get-Driver scream https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip FA33E25F9A46C61E4E0CD83362C51C3D2A45C6FE4091AAD7507E240E40F1A520
+
+      - name: Install the first, with an input
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:RUNNER_TEMP\scream\Install\helpers\devcon-x64.exe" install "$env:RUNNER_TEMP\cable\vbMmeCable64_win10.inf" VBAudioVACWDM
           if (-not (Get-PnpDevice -Class MEDIA -Status OK | Where-Object HardwareID -Contains "VBAudioVACWDM")) { throw "The sound card does not work" }
-          Restart-Service AudioEndpointBuilder, AudioSrv -Force
           # the runner denies the microphone, and with it every input
           reg add HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone /v Value /t REG_SZ /d Allow /f
+
+      # the outputs of the first seem to share one cable; without this one the test plays one program at a time
+      - name: Install the second
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = "Stop"
+          $driver = "$env:RUNNER_TEMP\scream\Install\driver\x64"
+          # the signature on its list of files has expired, so sign that again with a key only this machine trusts
+          $key = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Audio Switch test" -CertStoreLocation Cert:\LocalMachine\My
+          Export-Certificate $key -FilePath "$env:RUNNER_TEMP\test.cer" | Out-Null
+          foreach ($store in "Root", "TrustedPublisher") { Import-Certificate "$env:RUNNER_TEMP\test.cer" -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null }
+          $signtool = Get-Item "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+          & $signtool sign /fd SHA256 /sm /sha1 $key.Thumbprint "$driver\scream.cat"
+          if ($LASTEXITCODE) { throw "It could not be signed" }
+          & "$env:RUNNER_TEMP\scream\Install\helpers\devcon-x64.exe" install "$driver\Scream.inf" "*Scream"
+          if (-not (Get-PnpDevice -Class MEDIA -Status OK | Where-Object HardwareID -Contains "*Scream")) { throw "The sound card does not work" }
+
+      - name: Let Windows find them
+        run: |
+          Restart-Service AudioEndpointBuilder, AudioSrv -Force
+          Start-Sleep 5
+          Get-PnpDevice -Class AudioEndpoint -PresentOnly | Format-Table -AutoSize Status, FriendlyName | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
 
       - name: Switch real devices and move an app
         run: cargo test --locked switches_real_sound -- --ignored --nocapture 2>&1 | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
