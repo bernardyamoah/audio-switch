@@ -146,6 +146,44 @@ jobs:
                   }
                   return found.ToArray();
               }
+              [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr data, int size, out int used);
+              [DllImport("ntdll.dll")] static extern int NtQueryObject(IntPtr handle, int kind, IntPtr data, int size, out int used);
+              [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+              [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+              [DllImport("kernel32.dll")] static extern bool DuplicateHandle(IntPtr from, IntPtr handle, IntPtr to, out IntPtr copy, uint access, bool inherit, uint options);
+              // how many handles of each type a program holds, to tell what grows
+              public static string HandleTypes(IntPtr process) {
+                  const int size = 1 << 20;
+                  IntPtr data = Marshal.AllocHGlobal(size), type = Marshal.AllocHGlobal(4096);
+                  try {
+                      int used;
+                      int error = NtQueryInformationProcess(process, 51, data, size, out used);
+                      if (error != 0) return "unknown, error " + error.ToString("X");
+                      var names = new System.Collections.Generic.Dictionary<int, string>();
+                      var counts = new System.Collections.Generic.SortedDictionary<string, int>();
+                      // two numbers of 8 bytes, then 40 bytes for each handle
+                      for (int n = 0, at = 16; n < (int)Marshal.ReadInt64(data); n++, at += 40) {
+                          int kind = Marshal.ReadInt32(data, at + 28);
+                          string name;
+                          if (!names.TryGetValue(kind, out name)) {
+                              name = "type " + kind;
+                              IntPtr copy;
+                              if (DuplicateHandle(process, Marshal.ReadIntPtr(data, at), GetCurrentProcess(), out copy, 0, false, 2)) {
+                                  if (NtQueryObject(copy, 2, type, 4096, out used) == 0) name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(type, 8), Marshal.ReadInt16(type) / 2);
+                                  CloseHandle(copy);
+                                  names[kind] = name;
+                              }
+                          }
+                          int count;
+                          counts.TryGetValue(name, out count);
+                          counts[name] = count + 1;
+                      }
+                      return string.Join(", ", counts);
+                  } finally {
+                      Marshal.FreeHGlobal(data);
+                      Marshal.FreeHGlobal(type);
+                  }
+              }
               [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr box, int item);
               public static string Message(IntPtr box) {
                   var text = new System.Text.StringBuilder(1024);
@@ -232,8 +270,21 @@ jobs:
               "{0}: brightest pixel of the hint {1:N0}" -f $name, $brightest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
               if ($brightest -lt 150) { throw "The search hint is too dark" }
           }
-          # collected, so a wrong name does not hide the steps after it
+          # collected, so one fault does not hide the steps after it
           $wrong = [Collections.Generic.List[string]]::new()
+          function Add-Wrong([string]$line) {
+              $wrong.Add($line)
+              Write-Host "::error::$line"
+          }
+          # goes on after a fault with a new start of the app
+          function Test-Part([string]$what, [scriptblock]$part) {
+              if ($app.HasExited) { Set-Variable app (Start-Hidden) -Scope 1 }
+              try { & $part } catch {
+                  Add-Wrong "$name, ${what}: $_"
+                  $app.Kill()
+                  $app.WaitForExit()
+              }
+          }
           function Test-Name($window, [string]$class, [int]$type, [string]$name) {
               $control = [Win]::Find($window, $class)
               try { $old = [Win]::OldName($control) } catch { $old = "error: $_" }
@@ -241,20 +292,20 @@ jobs:
                   $foundType = [Win]::Read($control, 30003)
                   $found = [Win]::Read($control, 30005)
               } catch {
-                  $wrong.Add("UI Automation could not read the ${class}: $_; MSAA name '$old'")
+                  Add-Wrong ("UI Automation could not read the ${class}: $_; MSAA name '$old'")
                   return
               }
               $line = "$class (window $control): UI Automation type $foundType, name '$found'; MSAA name '$old'"
               $line | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-              if ($foundType -ne $type -or $found -ne $name) { $wrong.Add("$line; expected type $type, name '$name'") }
+              if ($foundType -ne $type -or $found -ne $name) { Add-Wrong ("$line; expected type $type, name '$name'") }
           }
           function Write-Use([string]$when) {
               $app.Refresh()
               "{0}, {1}: working set {2:N1} MB, private {3:N1} MB" -f $name, $when, ($app.WorkingSet64 / 1MB), ($app.PrivateMemorySize64 / 1MB) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
           }
 
-          function Get-Held {
-              Start-Sleep 2
+          function Get-Held([int]$wait = 2) {
+              Start-Sleep $wait
               $app.Refresh()
               [pscustomobject]@{
                   Drawing = [Win]::GetGuiResources($app.Handle, 0)
@@ -265,13 +316,13 @@ jobs:
               }
           }
 
-          # Windows itself keeps a few between two times; one leaked at each of the ten goes past these
-          function Assert-NoLeak($before, [string]$what) {
+          # Windows itself keeps a few between two times; one leaked at each of ten openings goes past these
+          function Assert-NoLeak($before) {
               $after = Get-Held
               $slack = @{ Drawing = 5; Windows = 5; Handles = 9; Threads = 5; PrivateMB = 3 }
               foreach ($kind in $slack.Keys) {
-                  "{0}, {1} before and after 10 {2}: {3}, {4}" -f $name, $kind, $what, $before.$kind, $after.$kind | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-                  if ($after.$kind -gt $before.$kind + $slack[$kind]) { throw "Leak in ${kind}: $($before.$kind), then $($after.$kind)" }
+                  "{0}, {1} before and after 10 openings: {2}, {3}" -f $name, $kind, $before.$kind, $after.$kind | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if ($after.$kind -gt $before.$kind + $slack[$kind]) { Add-Wrong "$name, leak in ${kind}: $($before.$kind), then $($after.$kind)" }
               }
           }
 
@@ -291,6 +342,7 @@ jobs:
           function Assert-NoAnswer([string]$place) {
               if ([Win]::Shown($app.Id, "#32770").Length) { throw "The answer did not wait for $place" }
           }
+          $answers = @{ Told = 0; Failed = 0 }
           function Wait-Answer {
               Wait-Until { [Win]::Shown($app.Id, "#32770").Length } "No answer to the check" 60
               $box = [Win]::Shown($app.Id, "#32770")[0]
@@ -299,6 +351,7 @@ jobs:
               # GitHub may be slow or refuse, which is not a fault of the app
               $right = if ($name -eq "demo") { "^Audio Switch [\d.]+ is available\s+You have 1\.0\. Open the download page\?$" } else { "^Audio Switch is up to date\. You have [\d.]+\.$" }
               if ($text -notmatch $right -and $text -notlike "Could not check for updates.*") { throw "Wrong answer: $text" }
+              $answers[$(if ($text -like "Could not*") { "Failed" } else { "Told" })]++
               if ($text -like "*download page*" -and [Win]::DefaultButton($box) -ne 7) { throw "Return would open the download page" }
               $box
           }
@@ -308,43 +361,68 @@ jobs:
               else { [Win]::PostMessage($box, 0x10, $none, $none) | Out-Null }
               Wait-Until { -not [Win]::Shown($app.Id, "#32770").Length } "The answer did not close"
           }
-          function Test-Checks {
-              Start-Check
-              $box = Wait-Answer
-              Start-Sleep -Milliseconds 300
-              Save-Picture $box "$name-update"
-              Close-Answer $box
-
-              $before = Get-Held
-              foreach ($n in 1..10) { Start-Check; Close-Answer (Wait-Answer) }
-              Assert-NoLeak $before "checks for updates"
-
-              # 0x312 is the hotkey; the answer waits for the window, and then comes once
+          # Windows fills its network and certificate caches at first, which levels off; a leak goes on at the same pace
+          function Test-ManyChecks {
+              $answers.Told = $answers.Failed = 0
+              $held = @{}
+              foreach ($count in 0, 10, 20, 30, 40) {
+                  if ($count) { foreach ($n in 1..10) { Start-Check; Close-Answer (Wait-Answer) } }
+                  # closing a connection goes on for a while
+                  $held[$count] = Get-Held 5
+                  Write-Held "after $count more checks" $held[$count]
+              }
+              Write-Held "20 seconds later" (Get-Held 20)
+              "{0}, answers: {1} told the version, {2} could not check" -f $name, $answers.Told, $answers.Failed | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              # for the last 20 checks together
+              $slack = @{ Drawing = 3; Windows = 3; Handles = 6; Threads = 3; PrivateMB = 1 }
+              foreach ($kind in $slack.Keys) {
+                  if ($held[40].$kind -gt $held[20].$kind + $slack[$kind]) { Add-Wrong "$name, $kind still grows with each check: $((0, 10, 20, 30, 40 | ForEach-Object { $held[$_].$kind }) -join ', ')" }
+              }
+          }
+          function Write-Held([string]$when, $held) {
+              "{0}, {1}: handles {2}, threads {3}, private {4} MB, drawing {5}, windows {6}" -f $name, $when, $held.Handles, $held.Threads, $held.PrivateMB, $held.Drawing, $held.Windows | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              "  handles by type: $([Win]::HandleTypes($app.Handle))" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+          }
+          # 0x312 is the hotkey
+          function Start-CheckBehindWindow {
               Start-Check 0x312
               Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The hotkey did not open the window"
               Start-Sleep 3
               Assert-NoAnswer "the window"
-              if ([Win]::Find($none, "AudioSwitchPicker") -eq $none) { throw "The window closed by itself during a check" }
-              Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
-              $box = Wait-Answer
-              Close-Answer $box
-              Start-Sleep 1
-              if ([Win]::Shown($app.Id, "#32770").Length) { throw "The answer came twice" }
-
+          }
+          function Test-Checks {
+              Test-Part "one check" {
+                  Start-Check
+                  $box = Wait-Answer
+                  Start-Sleep -Milliseconds 300
+                  Save-Picture $box "$name-update"
+                  Close-Answer $box
+              }
+              # both run the same code for this
+              if ($name -eq "released") { Test-Part "many checks" { Test-ManyChecks } }
+              Test-Part "window open during a check" {
+                  Start-CheckBehindWindow
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  if ($window -eq $none) { throw "The window closed by itself" }
+                  Close-Picker $window
+                  Close-Answer (Wait-Answer)
+                  Start-Sleep 1
+                  if ([Win]::Shown($app.Id, "#32770").Length) { throw "The answer came twice" }
+              }
               # held by the window until the menu is open, and from then on by the menu alone
-              Start-Check 0x312
-              Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The hotkey did not open the window"
-              Start-Sleep 2
-              Open-Menu
-              $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 2)
-              if ($item -notlike "Checking for Updates*, grey") { throw "During a check the menu says '$item'" }
-              $window = [Win]::Find($none, "AudioSwitchPicker")
-              if ($window -ne $none) { Close-Picker $window }
-              Start-Sleep 1
-              if (-not [Win]::Shown($app.Id, "#32768").Length) { throw "The menu closed by itself" }
-              Assert-NoAnswer "the menu"
-              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
-              Close-Answer (Wait-Answer)
+              Test-Part "menu open during a check" {
+                  Start-CheckBehindWindow
+                  Open-Menu
+                  $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 2)
+                  if ($item -notlike "Checking for Updates*, grey") { throw "The menu says '$item'" }
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  if ($window -ne $none) { Close-Picker $window }
+                  Start-Sleep 1
+                  if (-not [Win]::Shown($app.Id, "#32768").Length) { throw "The menu closed by itself" }
+                  Assert-NoAnswer "the menu"
+                  [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
+                  Close-Answer (Wait-Answer)
+              }
           }
 
           function Start-Hidden {
@@ -455,25 +533,29 @@ jobs:
                   if ($name -eq "demo") { Show-Speakers $window "game" }
                   Close-Picker $window
               }
-              Assert-NoLeak $before "openings"
+              Assert-NoLeak $before
 
-              Test-Checks
+              # with the dot, a new start of the app is also seen here
+              . Test-Checks
 
-              Write-Use "hidden again"
-              $start = $app.TotalProcessorTime
-              Start-Sleep 10
-              $app.Refresh()
-              $used = ($app.TotalProcessorTime - $start).TotalMilliseconds
-              "{0}, hidden for 10 seconds: {1:N0} ms of CPU" -f $name, $used | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-              if ($used -gt 200) { throw "It is busy while hidden" }
-
-              # it has to quit with an answer open, and during a check
-              Start-Check
-              $null = Wait-Answer
-              Stop-App
-              $app = Start-Hidden
-              Start-Check 0x10
-              Stop-App
+              Test-Part "idle" {
+                  Write-Use "hidden again"
+                  $start = $app.TotalProcessorTime
+                  Start-Sleep 10
+                  $app.Refresh()
+                  $used = ($app.TotalProcessorTime - $start).TotalMilliseconds
+                  "{0}, hidden for 10 seconds: {1:N0} ms of CPU" -f $name, $used | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if ($used -gt 200) { throw "It is busy while hidden" }
+              }
+              Test-Part "quit with an answer open" {
+                  Start-Check
+                  $null = Wait-Answer
+                  Stop-App
+              }
+              Test-Part "quit during a check" {
+                  Start-Check 0x10
+                  Stop-App
+              }
           }
 
           # apps that take three seconds to find must hold up nothing, and move nothing when they come
