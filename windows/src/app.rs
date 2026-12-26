@@ -1,9 +1,12 @@
 //! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
 use crate::sound::{self, Sound};
-use crate::{List, RETURN, Row, Segment, Side, segments, solar};
+use crate::{Icon, List, RETURN, Row, Segment, Side, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::Common::*, Direct2D::*, DirectWrite::*, Dwm::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Gdi::*},
@@ -19,11 +22,15 @@ const ROW: f32 = 40.0;
 const HEADING: f32 = 30.0;
 const EDGE: f32 = 8.0;
 const BAR: f32 = 40.0;
+/// An app's own icon. At twice the size that is 48, which most icons have.
+const ICON: f32 = 24.0;
 
 const TRAY_CLASS: PCWSTR = w!("AudioSwitchTray");
 const PICKER_CLASS: PCWSTR = w!("AudioSwitchPicker");
 const TRAY: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
+const APPS: u32 = WM_APP + 3;
+const ICONS: u32 = WM_APP + 4;
 /// Return on the tray icon; the windows crate only has the click.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EDIT: usize = 1;
@@ -38,7 +45,19 @@ struct App {
     hotkey: bool,
     icon: Cell<HICON>,
     light: Cell<bool>,
+    /// Whether the apps are being read.
+    reading: Cell<bool>,
+    /// Whether their icons are.
+    reading_icons: Cell<bool>,
+    /// How many there were last time.
+    apps: Cell<usize>,
 }
+
+/// What was read, on its way to the window it is for. That is known by its `closed`.
+type Found<T> = Mutex<Option<(Arc<AtomicBool>, T)>>;
+static FOUND: Found<Vec<crate::App>> = Mutex::new(None);
+/// Each with the key of its app.
+static FOUND_ICONS: Found<Vec<(String, Icon)>> = Mutex::new(None);
 
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
@@ -110,6 +129,9 @@ fn start() -> Result<&'static App> {
             hotkey: RegisterHotKey(Some(window), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'O' as u32).is_ok(),
             icon: Cell::new(tray_icon(light)),
             light: Cell::new(light),
+            reading: Cell::new(false),
+            reading_icons: Cell::new(false),
+            apps: Cell::new(0),
         }));
         APP.set(Some(app));
         app.add_icon();
@@ -151,6 +173,52 @@ impl App {
             let _ = Shell_NotifyIconW(NIM_ADD, &data);
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
+    }
+
+    /// Reads the apps for a window. If a read for an earlier window still runs, its end starts this
+    /// one, so that stuck ones cannot pile up.
+    fn read_apps(&self, picker: &Picker) {
+        if !self.reading.replace(true) && !self.read(&FOUND, APPS, &picker.closed, sound::apps) {
+            self.reading.set(false);
+        }
+    }
+
+    /// Reads the icons in the same way, but apart: one file on a slow disk holds up only them.
+    fn read_icons(&self, picker: &Picker) {
+        let apps = picker.list.borrow().apps.clone();
+        if apps.is_empty() || self.reading_icons.replace(true) {
+            return;
+        }
+        let side = pixels(ICON, picker.dpi) as usize;
+        let read = move |closed: &AtomicBool| {
+            let open = apps.iter().take_while(|_| !closed.load(Ordering::Relaxed));
+            open.filter_map(|app| Some((app.key.clone(), sound::icon(app, side)?))).collect()
+        };
+        if !self.read(&FOUND_ICONS, ICONS, &picker.closed, read) {
+            self.reading_icons.set(false);
+        }
+    }
+
+    /// Runs on a thread that ends with it, because a slow disk can hold it up, and tells the tray
+    /// window. False if there can be no thread.
+    fn read<T: Send + 'static>(
+        &self,
+        found: &'static Found<T>,
+        message: u32,
+        closed: &Arc<AtomicBool>,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> bool {
+        let (window, closed) = (self.window.0 as isize, closed.clone());
+        let run = move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            let result = work(&closed);
+            CoUninitialize();
+            if let Ok(mut found) = found.lock() {
+                *found = Some((closed, result));
+            }
+            let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
+        };
+        std::thread::Builder::new().spawn(run).is_ok()
     }
 
     fn menu(&self, x: i32, y: i32) {
@@ -240,6 +308,33 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
             _ => {}
         },
         OPEN | WM_HOTKEY => open(app),
+        APPS => {
+            let found = FOUND.lock().ok().and_then(|mut found| found.take());
+            if let Some((closed, apps)) = found {
+                app.reading.set(false);
+                match picker() {
+                    Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => {
+                        app.apps.set(apps.len());
+                        picker.show_apps(apps);
+                        app.read_icons(&picker);
+                    }
+                    // these were for a window that has closed, and can be out of date
+                    Some(picker) => app.read_apps(&picker),
+                    None => {}
+                }
+            }
+        }
+        ICONS => {
+            let found = FOUND_ICONS.lock().ok().and_then(|mut found| found.take());
+            if let Some((closed, icons)) = found {
+                app.reading_icons.set(false);
+                match picker() {
+                    Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => picker.show_icons(icons),
+                    Some(picker) => app.read_icons(&picker),
+                    None => {}
+                }
+            }
+        }
         WM_SETTINGCHANGE => {
             let light = is_light(w!("SystemUsesLightTheme"));
             if app.light.replace(light) != light {
@@ -285,6 +380,8 @@ struct Picker {
     back: Owned<HBRUSH>,
     font: Owned<HFONT>,
     dpi: u32,
+    /// The most the window can be high.
+    limit: i32,
     hotkey: bool,
     /// Windows 10 gives the window no edge of its own.
     edged: bool,
@@ -294,13 +391,20 @@ struct Picker {
     /// An input method shows its text over the empty search field.
     composing: Cell<bool>,
     action_left: Cell<f32>,
+    /// What went wrong, shown in the bar until the next move.
+    problem: RefCell<Option<String>>,
+    /// When the view last changed, and when the apps came in.
+    turned: Cell<Option<Instant>>,
+    grown: Cell<Option<Instant>>,
+    /// Tells the threads that read for this window to stop.
+    closed: Arc<AtomicBool>,
 }
 
 impl Picker {
     fn open(app: &App) -> Result<()> {
         unsafe {
             let mut sound = Sound::new()?;
-            let list = List::new(sound.devices());
+            let list = List::new(sound.devices(), Vec::new());
             let mut pointer = POINT::default();
             let _ = GetCursorPos(&mut pointer);
             let monitor = MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST);
@@ -310,10 +414,9 @@ impl Picker {
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same)?;
             let px = |v: f32| pixels(v, dpi);
             let area = info.rcWork;
-            // for every device, so the window keeps its size while you type
-            let content: i32 = list.rows.iter().map(|row| px(row_height(row))).sum();
-            let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
-            let height = (top + content + edge + px(BAR)).min(px(480.0)).min((area.bottom - area.top) * 8 / 10);
+            let limit = px(560.0).min((area.bottom - area.top) * 8 / 10);
+            // room for as many apps as last time, so the window seldom has to grow
+            let height = window_height(&list, app.apps.get(), dpi).min(limit);
             let width = px(WIDTH).min(area.right - area.left);
             let (x, y) = ((area.left + area.right - width) / 2, area.top + (area.bottom - area.top) / 5);
 
@@ -369,6 +472,7 @@ impl Picker {
                 )
             };
             let visible = WS_VISIBLE.0 as i32;
+            let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
             let children = || -> Result<(HWND, HWND)> {
                 let edit =
                     child(EDIT, w!("EDIT"), PCWSTR::null(), visible | ES_AUTOHSCROLL, px(18.0), px(16.0), width - 2 * px(18.0), px(24.0))?;
@@ -400,22 +504,21 @@ impl Picker {
                 back,
                 font,
                 dpi,
+                limit,
                 hotkey: app.hotkey,
                 edged,
                 pointer: Cell::new(pointer),
                 pressed: Cell::new(false),
                 composing: Cell::new(false),
                 action_left: Cell::new(f32::MAX),
+                problem: RefCell::new(None),
+                turned: Cell::new(None),
+                grown: Cell::new(None),
+                closed: Arc::default(),
             });
             PICKER.set(Some(picker.clone()));
 
-            if let Some(names) = &picker.names {
-                for (control, name) in [(edit, w!("Search sound devices")), (rows, w!("Sound devices"))] {
-                    for property in NAME {
-                        let _ = names.SetHwndPropStr(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, property, name);
-                    }
-                }
-            }
+            picker.name_controls();
             send(edit, WM_SETFONT, picker.font.0 as usize, 0);
             send(edit, EM_SETLIMITTEXT, 200, 0);
             // so typed text and the hint start at the same place
@@ -435,12 +538,71 @@ impl Picker {
             let _ = set(DWMWA_CLOAK, 0);
             let _ = SetForegroundWindow(window);
             picker.announce();
+            // once for each window: an app started later takes the focus, which closes this one
+            app.read_apps(&picker);
             Ok(())
         }
     }
 
     fn close(&self) {
         let _ = unsafe { DestroyWindow(self.window) };
+    }
+
+    fn name_controls(&self) {
+        let Some(names) = &self.names else { return };
+        let (search, rows) = match self.list.borrow().app() {
+            Some(app) => (format!("Search speakers for {}", app.name), format!("Speakers for {}", app.name)),
+            None => ("Search sound devices".into(), "Sound devices".into()),
+        };
+        for (control, name) in [(self.edit, HSTRING::from(search)), (self.rows, HSTRING::from(rows))] {
+            for property in NAME {
+                let _ = unsafe { names.SetHwndPropStr(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, property, &name) };
+            }
+        }
+    }
+
+    /// Adds the apps below the devices. The window grows downwards, so only its bar moves.
+    fn show_apps(&self, apps: Vec<crate::App>) {
+        let chosen = self.list.borrow().chosen;
+        let top = send(self.rows, LB_GETTOPINDEX, 0, 0);
+        self.list.borrow_mut().change(|list| list.apps = apps);
+        let height = {
+            let list = self.list.borrow();
+            window_height(&list, list.apps.len(), self.dpi).min(self.limit)
+        };
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.window, &mut client);
+            let edge = pixels(EDGE, self.dpi);
+            let rows = height - pixels(SEARCH + 1.0 + EDGE, self.dpi) - edge - pixels(BAR, self.dpi);
+            for (window, width, height) in [(self.window, client.right, height), (self.rows, client.right - 2 * edge, rows)] {
+                let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        self.grown.set(Some(Instant::now()));
+        self.fill();
+        send(self.rows, LB_SETTOPINDEX, top as usize, 0);
+        if self.list.borrow().chosen != chosen {
+            self.announce();
+        }
+    }
+
+    /// Only paints again: no row changes its text or its place.
+    fn show_icons(&self, icons: Vec<(String, Icon)>) {
+        let mut list = self.list.borrow_mut();
+        for (key, icon) in icons {
+            list.apps.iter_mut().filter(|app| app.key == key).for_each(|app| app.icon = Some(icon.clone()));
+        }
+        drop(list);
+        let _ = unsafe { InvalidateRect(Some(self.rows), None, false) };
+    }
+
+    /// Whether a click may have been meant for what was there a moment ago, such as the second
+    /// half of a double click. What the apps moved are only they themselves and the bar.
+    fn too_soon(&self, moved: bool) -> bool {
+        let limit = unsafe { GetDoubleClickTime() } as u128;
+        let recent = |when: &Cell<Option<Instant>>| when.get().is_some_and(|when| when.elapsed().as_millis() < limit);
+        recent(&self.turned) || moved && recent(&self.grown)
     }
 
     /// Puts every row into the native list.
@@ -457,18 +619,17 @@ impl Picker {
     }
 
     fn label(&self, row: usize) -> HSTRING {
-        let list = self.list.borrow();
-        match &list.rows[row] {
-            Row::Heading(side) => side.title().into(),
-            Row::Message(text) => text.into(),
-            Row::Device(n) => (&list.devices[*n].label()).into(),
-        }
+        self.list.borrow().label(row).into()
     }
 
     fn show_chosen(&self) {
         // the highest number takes the highlight away
         let chosen = self.list.borrow().chosen.unwrap_or(usize::MAX);
         send(self.rows, LB_SETCURSEL, chosen, 0);
+        // the first one brings its heading along
+        if chosen == 1 {
+            send(self.rows, LB_SETTOPINDEX, 0, 0);
+        }
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
@@ -476,7 +637,11 @@ impl Picker {
     fn announce(&self) {
         // with no device to choose, the first row says why
         let chosen = self.list.borrow().chosen.unwrap_or(0);
-        let text = BSTR::from_wide(&self.label(chosen));
+        self.speak(&self.label(chosen).to_string());
+    }
+
+    fn speak(&self, text: &str) {
+        let text = BSTR::from(text);
         unsafe {
             if UiaClientsAreListening().as_bool()
                 && let Ok(provider) = UiaHostProviderFromHwnd(self.edit)
@@ -495,10 +660,16 @@ impl Picker {
     fn search(&self) {
         let mut text = [0u16; 256];
         let length = unsafe { GetWindowTextW(self.edit, &mut text) } as usize;
-        if self.list.borrow().search.is_empty() != (length == 0) {
+        let text = String::from_utf16_lossy(&text[..length]);
+        // so already when a change of view has emptied it
+        if text == self.list.borrow().search {
+            return;
+        }
+        if self.list.borrow().search.is_empty() != text.is_empty() {
             self.redraw_search();
         }
-        self.list.borrow_mut().filter(String::from_utf16_lossy(&text[..length]));
+        self.problem.take();
+        self.list.borrow_mut().filter(text);
         self.fill();
         self.announce();
     }
@@ -513,6 +684,8 @@ impl Picker {
             if self.composing.get() || GetWindowTextLengthW(self.edit) > 0 {
                 return;
             }
+            let speakers = self.list.borrow().picking.is_some();
+            let hint = if speakers { w!("Search speakers\u{2026}") } else { w!("Search sound devices\u{2026}") };
             let mut place = RECT::default();
             send(self.edit, EM_GETRECT, 0, &mut place as *mut RECT as isize);
             // the caret inverts what is under it, so it must be away while that changes
@@ -521,7 +694,7 @@ impl Picker {
             let old = SelectObject(dc, (*self.font).into());
             SetTextColor(dc, gdi(self.paint.soft()));
             SetBkColor(dc, gdi(self.paint.back()));
-            let _ = TextOutW(dc, place.left, place.top, w!("Search sound devices\u{2026}").as_wide());
+            let _ = TextOutW(dc, place.left, place.top, hint.as_wide());
             SelectObject(dc, old);
             ReleaseDC(Some(self.edit), dc);
             if hidden {
@@ -539,9 +712,12 @@ impl Picker {
             return;
         }
         if !new.iter().map(|d| &d.id).eq(old.iter().map(|d| &d.id)) {
-            let chosen = || self.list.borrow().current().map(|d| d.id.clone());
+            let chosen = || {
+                let list = self.list.borrow();
+                list.chosen.and_then(|row| list.key(row)).map(str::to_owned)
+            };
             let before = chosen();
-            self.list.borrow_mut().replace(new);
+            self.list.borrow_mut().change(|list| list.devices = new);
             self.fill();
             if chosen() != before {
                 self.announce();
@@ -582,8 +758,12 @@ impl Picker {
     fn row_at(&self, l: LPARAM) -> Option<usize> {
         let point = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
         let row = send(self.rows, LB_ITEMFROMPOINT, 0, l.0) as usize & 0xffff;
-        self.list.borrow().device(row)?;
+        self.list.borrow().key(row)?;
         unsafe { PtInRect(&self.place(row), point).as_bool() }.then_some(row)
+    }
+
+    fn is_app(&self, row: usize) -> bool {
+        matches!(self.list.borrow().rows.get(row), Some(Row::App(_)))
     }
 
     fn hover(&self, l: LPARAM) {
@@ -596,11 +776,13 @@ impl Picker {
         let Some(row) = self.row_at(l) else { return };
         let before = self.list.borrow_mut().chosen.replace(row);
         if before != Some(row) {
+            self.problem.take();
             self.show_chosen();
         }
     }
 
     fn step(&self, down: bool) {
+        self.problem.take();
         self.list.borrow_mut().step(down);
         self.show_chosen();
         self.announce();
@@ -609,13 +791,20 @@ impl Picker {
     /// Whether the key was for the list. While an input method is composing, Windows sends
     /// VK_PROCESSKEY in place of these keys, so they stay with it.
     fn key(&self, key: u16, l: LPARAM) -> bool {
+        // bit 30 marks a key that is held down
+        let held = l.0 & 1 << 30 != 0;
         match VIRTUAL_KEY(key) {
             VK_DOWN => self.step(true),
             VK_UP => self.step(false),
             VK_TAB => self.step(unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0),
-            // bit 30 marks a key that is held down
-            VK_RETURN if l.0 & 1 << 30 == 0 => self.confirm(),
+            VK_RETURN if !held => self.confirm(),
             VK_RETURN => {}
+            VK_ESCAPE | VK_BACK if self.list.borrow().search.is_empty() && self.list.borrow().picking.is_some() => {
+                // a key still held down was for the search it has just emptied
+                if !held {
+                    self.pick(None);
+                }
+            }
             VK_ESCAPE if self.list.borrow().search.is_empty() => self.close(),
             VK_ESCAPE => {
                 let _ = unsafe { SetWindowTextW(self.edit, None) };
@@ -626,13 +815,58 @@ impl Picker {
     }
 
     fn confirm(&self) {
-        let Some(device) = self.list.borrow().current().cloned() else {
-            return;
+        let list = self.list.borrow();
+        let (device, view) = match list.current() {
+            Some(Row::App(n)) => (None, Some(*n)),
+            Some(Row::Device(n)) => (Some(list.devices[*n].clone()), None),
+            Some(Row::Default) => (None, None),
+            _ => return,
         };
-        self.close();
-        if sound::switch(&device.id).is_err() {
-            say(&format!("Could not switch to {}. Check that it is still connected, then try again.", device.name));
+        let app = list.app().cloned();
+        drop(list);
+        if view.is_some() {
+            self.pick(view);
+        } else if let Some(app) = app {
+            let result = sound::assign(&app, device.as_ref().map(|d| d.id.as_str()));
+            if result.is_ok() {
+                return self.close();
+            }
+            let (id, name) = device.map_or((None, "Default".into()), |d| (Some(d.id), d.name));
+            let now = sound::output(&app);
+            let problem = if now.as_ref() == Some(&id) {
+                format!("Only part of the sound switched to {name}.")
+            } else {
+                format!("Could not switch to {name}.")
+            };
+            if let Some(now) = now {
+                self.list
+                    .borrow_mut()
+                    .change(|list| list.apps.iter_mut().filter(|a| a.key == app.key).for_each(|a| a.output = now.clone()));
+                self.fill();
+            }
+            self.speak(&problem);
+            self.problem.replace(Some(problem));
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        } else if let Some(device) = device {
+            self.close();
+            if sound::switch(&device.id).is_err() {
+                say(&format!("Could not switch to {}. Check that it is still connected, then try again.", device.name));
+            }
         }
+    }
+
+    /// Goes to the speakers for an app, or with none back to the first view.
+    fn pick(&self, app: Option<usize>) {
+        self.problem.take();
+        self.list.borrow_mut().pick(app);
+        self.turned.set(Some(Instant::now()));
+        self.name_controls();
+        let _ = unsafe { SetWindowTextW(self.edit, None) };
+        self.redraw_search();
+        self.fill();
+        let view = self.list.borrow().app().map(|app| format!("Speaker for {}. {STAYS} ", app.name)).unwrap_or_default();
+        let chosen = self.list.borrow().chosen.unwrap_or(0);
+        self.speak(&format!("{view}{}", self.label(chosen)));
     }
 
     fn draw_row(&self, item: &DRAWITEMSTRUCT) {
@@ -641,33 +875,44 @@ impl Picker {
         let paint = &self.paint;
         let width = (item.rcItem.right - item.rcItem.left) as f32 * 96.0 / self.dpi as f32;
         paint.draw(item.hDC, &item.rcItem, || {
-            let device = match row {
-                Row::Heading(side) => {
-                    paint.text(side.title(), &paint.bold, paint.soft(), 10.0, 0.0, width - 20.0, HEADING, false);
+            let (icon, name) = match row {
+                Row::Heading(text) => {
+                    paint.text(text, &paint.bold, paint.soft(), 10.0, 0.0, width - 20.0, HEADING, false);
                     return;
                 }
                 Row::Message(text) => {
                     paint.text(text, &paint.detail, paint.soft(), 10.0, 0.0, width - 20.0, ROW, false);
                     return;
                 }
-                Row::Device(n) => &list.devices[*n],
+                Row::Device(n) => (list.devices[*n].icon(), list.devices[*n].name.as_str()),
+                Row::App(n) => (solar::WINDOW, list.apps[*n].name.as_str()),
+                Row::Default => (solar::SPEAKER, "Default"),
             };
             if list.chosen == Some(item.itemID as usize) {
                 paint.fill(0.0, 0.0, width, ROW, 8.0, paint.veil(0.07, 0.1));
             }
-            paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
-            paint.icon(device.icon(), 15.5, 12.5, 15.0, paint.front());
+            let own = if let Row::App(n) = row { list.apps[*n].icon.as_ref() } else { None };
+            if !own.is_some_and(|own| paint.picture(own, 23.0, 20.0)) {
+                paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
+                paint.icon(icon, 15.5, 12.5, 15.0, paint.front());
+            }
             let mut right = width - 10.0;
-            if let Some(level) = device.level() {
+            if let Row::Device(n) = row
+                && let Some(level) = list.devices[*n].level()
+            {
                 let text = paint.text(&level, &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true);
                 paint.icon(solar::VOLUME, right - text - 20.0, 12.5, 15.0, paint.soft());
                 // one width, so the numbers line up from row to row
                 right -= 60.0 + 12.0;
             }
-            if device.current {
+            if list.in_use(item.itemID as usize) {
                 right -= paint.text("In use", &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true) + 12.0;
             }
-            paint.text(&device.name, &paint.name, paint.front(), 46.0, 0.0, right - 46.0, ROW, false);
+            if let Row::App(n) = row {
+                let room = width * 0.4;
+                right -= paint.text(list.speaker(&list.apps[*n]), &paint.detail, paint.soft(), right - room, 0.0, room, ROW, true) + 12.0;
+            }
+            paint.text(name, &paint.name, paint.front(), 46.0, 0.0, right - 46.0, ROW, false);
         });
     }
 
@@ -687,16 +932,23 @@ impl Picker {
                 paint.fill(0.0, top, width, BAR, 0.0, paint.veil(0.06, 0.08));
                 paint.fill(0.0, top, width, 1.0, 0.0, line);
                 paint.icon(solar::SPEAKER, 18.0, top + 12.5, 15.0, paint.soft());
-                let hint = if self.hotkey { "Ctrl + Alt + O opens this" } else { "Sound" };
-                paint.text(hint, &paint.small, paint.soft(), 41.0, top, 240.0, BAR, false);
-                if let Some(device) = self.list.borrow().current() {
+                let mut left = width;
+                if let Some(action) = self.list.borrow().action() {
                     let key = width - 32.0;
                     paint.fill(key, top + 10.0, 22.0, 20.0, 5.0, paint.veil(0.06, 0.08));
                     paint.icon(RETURN, key + 5.0, top + 14.0, 12.0, paint.front());
-                    let action = if device.side == Side::Output { "Use for Output" } else { "Use for Input" };
-                    let text = paint.text(action, &paint.bold, paint.front(), key - 208.0, top, 200.0, BAR, true);
-                    self.action_left.set(key - 8.0 - text);
+                    let text = paint.text(&action, &paint.bold, paint.front(), key - 248.0, top, 240.0, BAR, true);
+                    left = key - 8.0 - text;
                 }
+                self.action_left.set(left);
+                let problem = self.problem.borrow();
+                let (hint, with) = match &*problem {
+                    Some(problem) => (problem.as_str(), paint.front()),
+                    None if self.list.borrow().picking.is_some() => (STAYS, paint.soft()),
+                    None if self.hotkey => ("Ctrl + Alt + O opens this", paint.soft()),
+                    None => ("Sound", paint.soft()),
+                };
+                paint.text(hint, &paint.small, with, 41.0, top, left - 41.0 - 16.0, BAR, false);
                 if self.edged {
                     paint.fill(0.0, 0.0, width, 1.0, 0.0, line);
                     paint.fill(0.0, height - 1.0, width, 1.0, 0.0, line);
@@ -709,8 +961,20 @@ impl Picker {
     }
 }
 
+/// Windows moves some sound at once and leaves the rest to the app, and does not say which.
+const STAYS: &str = "If the sound stays put, restart the app.";
+
 fn pixels(length: f32, dpi: u32) -> i32 {
     (length * dpi as f32 / 96.0).round() as i32
+}
+
+/// For every device and that many apps, so the window keeps its size while you type.
+fn window_height(list: &List, apps: usize, dpi: u32) -> i32 {
+    let sides = [Side::Output, Side::Input].iter().filter(|&&side| list.devices.iter().any(|d| d.side == side)).count();
+    let headings = sides + (apps > 0) as usize;
+    let rows = (list.devices.len() + apps).max(1);
+    let around = pixels(SEARCH + 1.0 + EDGE, dpi) + pixels(EDGE, dpi) + pixels(BAR, dpi);
+    around + headings as i32 * pixels(HEADING, dpi) + rows as i32 * pixels(ROW, dpi)
 }
 
 fn row_height(row: &Row) -> f32 {
@@ -757,18 +1021,19 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
             return LRESULT(picker.back.0 as isize);
         },
         WM_COMMAND if l.0 == picker.edit.0 as isize && (w.0 >> 16) as u32 == EN_CHANGE => picker.search(),
-        WM_LBUTTONDOWN => picker.pressed.set(true),
+        WM_LBUTTONDOWN => picker.pressed.set(!picker.too_soon(true)),
         WM_LBUTTONUP => {
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(window, &mut client) };
             let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
             let on_action = y >= client.bottom - pixels(BAR, picker.dpi) && x >= pixels(picker.action_left.get(), picker.dpi);
-            if picker.pressed.take() && on_action {
+            if picker.pressed.take() && on_action && !picker.too_soon(true) {
                 picker.confirm();
             }
         }
         // the names have to go while the controls still exist
         WM_DESTROY => {
+            picker.closed.store(true, Ordering::Relaxed);
             for control in [picker.edit, picker.rows] {
                 if let Some(names) = &picker.names {
                     let _ = unsafe { names.ClearHwndProps(control, OBJID_CLIENT.0 as u32, CHILDID_SELF, &NAME) };
@@ -822,12 +1087,14 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
             }
             // the native list would take the focus from the search field
             (LIST, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {
-                picker.pressed.set(true);
+                let on_app = picker.row_at(l).is_some_and(|row| picker.is_app(row));
+                picker.pressed.set(!picker.too_soon(on_app));
                 return LRESULT(0);
             }
             (LIST, WM_LBUTTONUP) => {
                 if picker.pressed.take()
                     && let Some(row) = picker.row_at(l)
+                    && !picker.too_soon(picker.is_app(row))
                 {
                     picker.list.borrow_mut().chosen = Some(row);
                     picker.confirm();
@@ -953,7 +1220,7 @@ impl Paint {
         }
     }
 
-    /// Returns how wide the text came out.
+    /// Returns how wide the text came out, which is never more than the width given.
     #[allow(clippy::too_many_arguments)]
     fn text(&self, text: &str, format: &IDWriteTextFormat, with: Colour, x: f32, y: f32, width: f32, height: f32, trailing: bool) -> f32 {
         let text: Vec<u16> = text.encode_utf16().collect();
@@ -969,7 +1236,31 @@ impl Paint {
             self.target.DrawTextLayout(at(x, y).point, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let _ = layout.GetMetrics(&mut size);
         }
-        size.width
+        size.width.min(width.max(0.0))
+    }
+
+    /// Draws a program's icon around a point, pixel for pixel so it stays sharp. The bitmap is made
+    /// anew each time: it is tiny, and so there is none to lose with the target or to keep.
+    fn picture(&self, icon: &Icon, x: f32, y: f32) -> bool {
+        unsafe {
+            let (mut dpi, mut same) = (96.0, 96.0);
+            self.target.GetDpi(&mut dpi, &mut same);
+            let side = icon.side as u32;
+            let about = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+            };
+            let pixels = icon.pixels.as_ptr() as _;
+            let Ok(bitmap) = self.target.CreateBitmap(D2D_SIZE_U { width: side, height: side }, Some(pixels), side * 4, &about) else {
+                return false;
+            };
+            let start = |middle: f32| (middle * dpi / 96.0 - side as f32 / 2.0).round() * 96.0 / dpi;
+            let (left, top, length) = (start(x), start(y), side as f32 * 96.0 / dpi);
+            let place = D2D_RECT_F { left, top, right: left + length, bottom: top + length };
+            self.target.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None);
+            true
+        }
     }
 
     /// An icon's lines on a 24 by 24 grid, the second one paler.

@@ -1,6 +1,6 @@
 # Audio Switch for Windows
 
-A small window to pick the sound output or microphone, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
+A small window to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
 
 ## Run
 
@@ -15,7 +15,26 @@ Windows may warn you the first time, because the file is not signed. Choose More
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, untick that, quit, and delete the file.
+It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file.
+
+## One app on its own speaker
+
+This part is a beta. Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to. An app without an icon of its own shows a small window.
+
+1. Choose the app and press Return.
+2. Choose a speaker and press Return. Default makes the app follow the computer again.
+
+Esc goes back to the first list. So does Backspace when the search is empty.
+
+- Windows remembers the choice, also after a restart. Audio Switch saves nothing.
+- A closed app is not in the list. To set it back to Default, open it and play something first. Or press Reset in Windows' Volume mixer (Settings, System, Sound), which resets every app.
+- Windows keeps the choice for the app's program file. An app that updates into a new folder can lose it.
+- Apps that run inside the same program, such as WebView2 or Java, can show up as one row and share one speaker.
+- The choice is for the whole app. You can't send one Chrome tab to a different speaker from the others.
+- An app that is already playing may stay on its old speaker. Windows moves some sound at once and leaves the rest to the app. If the sound stays put, restart the app.
+- An app with its own speaker setting may ignore this one.
+- An app shows Not connected if its speaker is away. Until it is back, Windows normally plays the app on the default.
+- This uses a part of Windows that Microsoft does not document, so an update could break it. If Windows does not have it, the Apps list is not shown.
 
 ## Build
 
@@ -28,11 +47,16 @@ cargo build --release
 
 The file is `target\release\audio-switch.exe`. `cargo test` runs the checks, on a Mac too. `cargo build --release --features demo` builds a version with made-up devices, for screenshots.
 
+One test switches real devices and moves the sound of real programs. It needs two outputs, plays a faint tone and changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`.
+
 ## Not tested yet
 
 It was written without a Windows computer. These need a try on a real one:
 
-- switching real devices, which uses a part of Windows that Microsoft does not document
+- real speakers, headphones and Bluetooth, since the tests only have a virtual sound card
+- giving Chrome, Spotify, a game or a Store app its own speaker
+- two apps playing on two speakers at the same time
+- a program that runs from a network drive
 - unplugging a device while the window is open
 - screens with different scaling
 - typing with an input method, such as Japanese
