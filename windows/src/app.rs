@@ -1,5 +1,6 @@
 //! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
 use crate::sound::{self, Sound};
+use crate::update::{self, Version};
 use crate::{Icon, List, RETURN, Row, Segment, Side, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
@@ -31,6 +32,7 @@ const TRAY: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const APPS: u32 = WM_APP + 3;
 const ICONS: u32 = WM_APP + 4;
+const UPDATE: u32 = WM_APP + 5;
 /// Return on the tray icon; the windows crate only has the click.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EDIT: usize = 1;
@@ -51,6 +53,10 @@ struct App {
     reading_icons: Cell<bool>,
     /// How many there were last time.
     apps: Cell<usize>,
+    /// From the choice in the menu until its answer is shown.
+    checking: Cell<bool>,
+    /// A menu or a message that an answer has to wait for is open.
+    busy: Cell<bool>,
 }
 
 /// What was read, on its way to the window it is for. That is known by its `closed`.
@@ -58,6 +64,7 @@ type Found<T> = Mutex<Option<(Arc<AtomicBool>, T)>>;
 static FOUND: Found<Vec<crate::App>> = Mutex::new(None);
 /// Each with the key of its app.
 static FOUND_ICONS: Found<Vec<(String, Icon)>> = Mutex::new(None);
+static FOUND_UPDATE: Found<Option<Version>> = Mutex::new(None);
 
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
@@ -70,7 +77,11 @@ fn picker() -> Option<Rc<Picker>> {
 }
 
 fn say(text: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Audio Switch"), MB_ICONWARNING | MB_SETFOREGROUND) };
+    ask(text, MB_ICONWARNING);
+}
+
+fn ask(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Audio Switch"), style | MB_SETFOREGROUND) }
 }
 
 pub fn run() {
@@ -132,6 +143,8 @@ fn start() -> Result<&'static App> {
             reading: Cell::new(false),
             reading_icons: Cell::new(false),
             apps: Cell::new(0),
+            checking: Cell::new(false),
+            busy: Cell::new(false),
         }));
         APP.set(Some(app));
         app.add_icon();
@@ -199,7 +212,7 @@ impl App {
         }
     }
 
-    /// Runs on a thread that ends with it, because a slow disk can hold it up, and tells the tray
+    /// Runs on a thread that ends with it, because a slow disk or network can hold it up, and tells the tray
     /// window. False if there can be no thread.
     fn read<T: Send + 'static>(
         &self,
@@ -221,6 +234,51 @@ impl App {
         std::thread::Builder::new().spawn(run).is_ok()
     }
 
+    fn check_for_updates(&self) {
+        if !self.checking.replace(true) && !self.read(&FOUND_UPDATE, UPDATE, &Arc::default(), |_| update::newest()) {
+            self.tell_update(None);
+        }
+    }
+
+    /// While a menu or message of ours is open, the answer to a check waits for it to close.
+    fn hold_answer<T>(&self, show: impl FnOnce() -> T) -> T {
+        // a menu can open while a message is
+        let outer = self.busy.replace(true);
+        let result = show();
+        self.busy.set(outer);
+        self.show_answer();
+        result
+    }
+
+    /// Does nothing if there is none, or if it still has to wait.
+    fn show_answer(&self) {
+        let _ = unsafe { PostMessageW(Some(self.window), UPDATE, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// The hotkey still works while this waits for an answer: the window opens in front of it.
+    fn tell_update(&self, newest: Option<Version>) {
+        self.checking.set(false);
+        let own = Version::own();
+        self.hold_answer(|| match newest {
+            None => say("Could not check for updates. Check your internet connection, then try again."),
+            Some(newest) if newest > own => {
+                let text = format!("Audio Switch {newest} is available\n\nYou have {own}. Open the download page?");
+                // a Return held too long in the window must not open the page
+                if ask(&text, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) == IDYES {
+                    let page = HSTRING::from(update::PAGE);
+                    let opened = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
+                    // the numbers up to 32 are errors
+                    if opened.0 as usize <= 32 {
+                        say(&format!("Could not open the download page. It is at {}", update::PAGE));
+                    }
+                }
+            }
+            Some(_) => {
+                ask(&format!("Audio Switch is up to date. You have {own}."), MB_ICONINFORMATION);
+            }
+        });
+    }
+
     fn menu(&self, x: i32, y: i32) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -228,11 +286,17 @@ impl App {
             let open_text = if self.hotkey { w!("Open\tCtrl+Alt+O") } else { w!("Open") };
             let _ = AppendMenuW(menu, MF_STRING, 1, open_text);
             let _ = AppendMenuW(menu, if starts { MF_CHECKED } else { MF_STRING }, 2, w!("Start with Windows"));
+            let (state, check_text) = if self.checking.get() {
+                (MF_GRAYED, w!("Checking for Updates\u{2026}"))
+            } else {
+                (MF_STRING, w!("Check for Updates\u{2026}"))
+            };
+            let _ = AppendMenuW(menu, state, 4, check_text);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit"));
             // without the first the menu stays open after a click elsewhere
             let _ = SetForegroundWindow(self.window);
-            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, self.window, None).0;
+            let picked = self.hold_answer(|| TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, self.window, None).0);
             let _ = DestroyMenu(menu);
             match picked {
                 1 => open(self),
@@ -240,6 +304,7 @@ impl App {
                     say("Windows did not let Audio Switch change whether it starts with Windows.")
                 }
                 3 => drop(DestroyWindow(self.window)),
+                4 => self.check_for_updates(),
                 _ => {}
             }
         }
@@ -333,6 +398,14 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
                     Some(picker) => app.read_icons(&picker),
                     None => {}
                 }
+            }
+        }
+        // would take the focus from what is open, and a key meant for that; it sends this again as it closes
+        UPDATE if app.busy.get() || picker().is_some() => {}
+        UPDATE => {
+            let found = FOUND_UPDATE.lock().ok().and_then(|mut found| found.take());
+            if let Some((_, newest)) = found {
+                app.tell_update(newest);
             }
         }
         WM_SETTINGCHANGE => {
@@ -1042,6 +1115,9 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_NCDESTROY => {
             PICKER.take();
+            if let Some(app) = APP.get() {
+                app.show_answer();
+            }
             return unsafe { DefWindowProcW(window, message, w, l) };
         }
         _ => return unsafe { DefWindowProcW(window, message, w, l) },

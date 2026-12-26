@@ -10,12 +10,12 @@ Windows may warn you the first time, because the file is not signed. Choose More
 
 - Up, Down or Tab moves, Return switches, Esc clears the search or closes.
 - The first output not in use is already highlighted, so the hotkey and then Return swaps between two.
-- Click the icon to open the window. Right-click it to start Audio Switch with Windows, or to quit.
+- Click the icon to open the window. Right-click it to start Audio Switch with Windows, to check for updates, or to quit.
 - If you move the file, tick Start with Windows again.
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It makes no network requests and keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file.
+It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file.
 
 ## One app on its own speaker
 
@@ -47,7 +47,7 @@ cargo build --release
 
 The file is `target\release\audio-switch.exe`. `cargo test` runs the checks, on a Mac too. `cargo build --release --features demo` builds a version with made-up devices, for screenshots.
 
-One test switches real devices and moves the sound of real programs. It needs two outputs, plays a faint tone and changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`.
+One test switches real devices and moves the sound of real programs. It needs two outputs, plays a faint tone and changes the computer's sound settings while it runs, so you have to ask for it: `cargo test -- --ignored --nocapture`. That also asks GitHub once for the newest version.
 
 ## Not tested yet
 

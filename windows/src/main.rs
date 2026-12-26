@@ -11,6 +11,7 @@ mod icon;
 mod player;
 #[cfg(windows)]
 mod sound;
+mod update;
 
 fn main() {
     #[cfg(windows)]
