@@ -45,6 +45,7 @@ import AppKit
     checkRoute()
     checkRoutes()
     checkWindow()
+    checkUpdate()
     print("ok")
 }
 

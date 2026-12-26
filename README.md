@@ -9,7 +9,7 @@ A small Mac app to pick the sound output or microphone, for the whole Mac or for
 
 Each row shows the volume of that output, and the battery of Bluetooth devices that report one.
 
-It needs macOS 14 or later, and has only been tested on macOS 27. It makes no network requests. While its window is closed it only waits for the hotkey, unless you have given an app its own speaker.
+It needs macOS 14 or later, and has only been tested on macOS 27. It goes online only when you press Check for Updates, which asks GitHub for the newest version and nothing else. While its window is closed it only waits for the hotkey, unless you have given an app its own speaker.
 
 On Windows? See [Audio Switch for Windows](windows/README.md).
 
@@ -26,7 +26,7 @@ The app is not notarised by Apple, so macOS blocks it the first time. Open Syste
 - Up, Down or Tab moves, Return switches, Esc clears the search or closes.
 - The next output is already highlighted, so the hotkey and then Return swaps between two.
 - Virtual devices such as BlackHole are listed last.
-- Click the menu bar icon to open the window. Right-click it to turn on Open at Login, or to quit.
+- Click the menu bar icon to open the window. Right-click it to turn on Open at Login, to check for updates, or to quit. If there is a newer version, Check for Updates offers to open its download page. It installs nothing by itself.
 
 While it runs, Audio Switch takes ⌃⌥O before other apps. If another app has already claimed it for itself, the bottom bar of the window leaves the shortcut out, and you open it from the icon.
 

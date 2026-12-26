@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { done(apps) }
         }
     }
+    var findNewest: (@escaping @MainActor ([Int]?) -> Void) -> Void = { done in Task { await done(newestVersion()) } }
+    var tell: @MainActor (UpdateAnswer) -> Void = tellUpdate
+    private var isChecking = false, answer: UpdateAnswer?
     // lazy, so that the self-check adds no icon
     private lazy var icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -71,9 +74,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         open.keyEquivalentModifierMask = [.control, .option]
         let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        let update = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate), keyEquivalent: "")
-        [open, login].forEach { $0.target = self }
+        [open, login, update].forEach { $0.target = self }
         icon.menu = menu
         icon.button?.performClick(nil)
         icon.menu = nil
@@ -87,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert(error: error)
             // seen even if macOS does not bring the app to the front
             alert.window.level = .floating
+            alert.window.preventsApplicationTerminationWhenModal = false
             NSApp.unhideWithoutActivation()
             NSApp.activate()
             alert.runModal()
@@ -94,6 +99,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {}
         // turned off in System Settings: only the user can turn it on again, there
         if app.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+    }
+
+    /// The only thing that goes online, and only when pressed.
+    @objc func checkForUpdates() {
+        guard !isChecking else { return }
+        isChecking = true
+        findNewest { [weak self] newest in
+            let own = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            self?.answer = UpdateAnswer(newest: newest, own: own.flatMap { versionNumbers($0) })
+            self?.tellAnswer()
+        }
+    }
+
+    /// Not while the device window is open: a message would close it.
+    private func tellAnswer() {
+        // in a turn of its own, after any menu or other message. Inside the main queue it would hold up the news about devices.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.panel == nil, let answer = self.answer else { return }
+                self.answer = nil
+                self.tell(answer)
+                self.isChecking = false
+            }
+        }
     }
 
     func toggle() { if panel == nil { show() } else { hide() } }
@@ -234,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderOut(nil)
         // gives the focus back to the app that had it; after a click elsewhere, the focus is already on its way there
         if hadFocus { NSApp.hide(nil) }
+        if answer != nil { tellAnswer() }
     }
 
     private func choose(_ device: Device) {
@@ -245,4 +275,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showInFront()
         return false
     }
+}
+
+@MainActor func updateAlert(_ answer: UpdateAnswer) -> NSAlert {
+    let alert = NSAlert()
+    (alert.messageText, alert.informativeText) = (answer.title, answer.text)
+    (answer.isNewer ? ["Download", "Later"] : ["OK"]).forEach { alert.addButton(withTitle: $0) }
+    // seen even if macOS does not bring the app to the front
+    alert.window.level = .floating
+    // an open message must not stop a logout
+    alert.window.preventsApplicationTerminationWhenModal = false
+    if answer.isNewer {
+        // a Return meant for another app must not open the browser; Esc is Later
+        alert.buttons[0].keyEquivalent = ""
+        alert.buttons[1].keyEquivalent = "\u{1b}"
+    }
+    return alert
+}
+
+@MainActor private func tellUpdate(_ answer: UpdateAnswer) {
+    let alert = updateAlert(answer)
+    NSApp.unhideWithoutActivation()
+    NSApp.activate()
+    let pressed = alert.runModal()
+    NSApp.hide(nil)
+    if answer.isNewer, pressed == .alertFirstButtonReturn { NSWorkspace.shared.open(newestRelease) }
 }

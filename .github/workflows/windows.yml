@@ -31,12 +31,6 @@ jobs:
         continue-on-error: true
         run: cargo test --locked asks_github -- --ignored --nocapture
 
-      # an experiment, to be removed once the event that each check leaves open is explained
-      - name: Find what leaves a handle open
-        continue-on-error: true
-        timeout-minutes: 8
-        run: cargo test --locked handles_left_open -- --ignored --nocapture
-
       - name: Build
         run: cargo build --release --locked
 
@@ -367,22 +361,20 @@ jobs:
               else { [Win]::PostMessage($box, 0x10, $none, $none) | Out-Null }
               Wait-Until { -not [Win]::Shown($app.Id, "#32770").Length } "The answer did not close"
           }
-          # Windows fills its network and certificate caches at first, which levels off; a leak goes on at the same pace
+          # Windows frees one event of each check only about a minute later, so that is waited for; a leak stays
           function Test-ManyChecks {
               $answers.Told = $answers.Failed = 0
-              $held = @{}
-              foreach ($count in 0, 10, 20, 30, 40) {
-                  if ($count) { foreach ($n in 1..10) { Start-Check; Close-Answer (Wait-Answer) } }
-                  # closing a connection goes on for a while
-                  $held[$count] = Get-Held 5
-                  Write-Held "after $count more checks" $held[$count]
-              }
-              Write-Held "20 seconds later" (Get-Held 20)
+              $before = Get-Held 5
+              Write-Held "before 20 checks" $before
+              foreach ($n in 1..20) { Start-Check; Close-Answer (Wait-Answer) }
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              Write-Held "after 20 checks, one more event for each is expected for a minute" (Get-Held 5)
               "{0}, answers: {1} told the version, {2} could not check" -f $name, $answers.Told, $answers.Failed | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-              # for the last 20 checks together
               $slack = @{ Drawing = 3; Windows = 3; Handles = 6; Threads = 3; PrivateMB = 1 }
+              do { $after = Get-Held 10 } while ($after.Handles -gt $before.Handles + $slack.Handles -and $clock.Elapsed.TotalSeconds -lt 150)
+              Write-Held ("{0:N0} seconds later" -f $clock.Elapsed.TotalSeconds) $after
               foreach ($kind in $slack.Keys) {
-                  if ($held[40].$kind -gt $held[20].$kind + $slack[$kind]) { Add-Wrong "$name, $kind still grows with each check: $((0, 10, 20, 30, 40 | ForEach-Object { $held[$_].$kind }) -join ', ')" }
+                  if ($after.$kind -gt $before.$kind + $slack[$kind]) { Add-Wrong "$name, leak in $kind after 20 checks: $($before.$kind), then $($after.$kind)" }
               }
           }
           function Write-Held([string]$when, $held) {
@@ -405,20 +397,7 @@ jobs:
                   Close-Answer $box
               }
               # both run the same code for this
-              if ($name -eq "released") {
-                  Test-Part "many checks" { Test-ManyChecks }
-                  # part of the same experiment: only the menu, closed with Escape
-                  Test-Part "menu only" {
-                      foreach ($count in 5, 20) {
-                          foreach ($n in 1..$count) {
-                              Open-Menu
-                              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
-                              Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close"
-                          }
-                          Write-Held "after $count menus" (Get-Held 5)
-                      }
-                  }
-              }
+              if ($name -eq "released") { Test-Part "many checks" { Test-ManyChecks } }
               Test-Part "window open during a check" {
                   Start-CheckBehindWindow
                   $window = [Win]::Find($none, "AudioSwitchPicker")

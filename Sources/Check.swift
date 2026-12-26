@@ -693,3 +693,67 @@ import CoreAudio
     app.hide()
     precondition(fake.live.isEmpty && fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
 }
+
+/// Reading and comparing versions, and when the answer is told. Never goes online.
+@MainActor func checkUpdate() {
+    let tag = "https://github.com/bernardyamoah/audio-switch/releases/tag/v"
+    precondition(versionNumbers(inAddress: tag + "1.2") == [1, 2] && versionNumbers(inAddress: tag + "1.10.3") == [1, 10, 3])
+    for bad in ["", "1.2", "https://github.com.example.org/bernardyamoah/audio-switch/releases/tag/v1.2", "http://github.com/bernardyamoah/audio-switch/releases/tag/v1.2",
+                "https://github.com/someone/audio-switch/releases/tag/v1.2",
+                // as long as the real one
+                "https://github.org/bernardyamoah/audio-switch/releases/tag/v1.2", "https://github.com/someone-other/audio-switch/releases/tag/v1.2", "https://github.com/bernardyamoah/audio-switch/releases/latest",
+                "/bernardyamoah/audio-switch/releases/tag/v1.2", tag] { precondition(versionNumbers(inAddress: bad) == nil, bad) }
+    for bad in ["1.2-beta", "1.2/", "1.2?a", " 1.2", "1.2\n", "1..2", ".1", "1.", "-1.2", "+1", "٣.١", "1.99999999999999999999", "1.2.3.4.5",
+                String(repeating: "1", count: 100_000), String(repeating: "1.", count: 100_000) + "1"] { precondition(versionNumbers(inAddress: tag + bad) == nil, String(bad.prefix(30))) }
+    precondition(isLater([1, 10], than: [1, 9]) && !isLater([1, 9], than: [1, 10]) && isLater([2], than: [1, 9, 9]) && isLater([1, 1, 1], than: [1, 1]))
+    precondition(!isLater([1, 1], than: [1, 1, 0]) && !isLater([1, 1, 0], than: [1, 1]) && !isLater([1, 1], than: [1, 1]))
+
+    let newer = UpdateAnswer(newest: [1, 2], own: [1, 1]), same = UpdateAnswer(newest: [1, 1], own: [1, 1]), failed = UpdateAnswer(newest: nil, own: [1, 1])
+    precondition(newer.title == "Audio Switch 1.2 is available" && newer.text == "You have 1.1." && newer.isNewer)
+    precondition(same.title == "Audio Switch is up to date" && same.text == "You have 1.1." && !same.isNewer && UpdateAnswer(newest: [1, 0], own: [1, 1]) == same)
+    precondition(failed.title == "Could not check for updates" && !failed.isNewer && UpdateAnswer(newest: [1, 2], own: nil) == failed)
+
+    // Return opens nothing, Esc is Later, and an open message does not stop a logout
+    for (answer, keys) in [(newer, ["", "\u{1b}"]), (same, ["\r"]), (failed, ["\r"])] {
+        let alert = updateAlert(answer)
+        alert.layout()
+        precondition(alert.buttons.map(\.keyEquivalent) == keys && !alert.window.preventsApplicationTerminationWhenModal)
+    }
+
+    // one question at a time, and the answer waits for the device window to close
+    let app = AppDelegate()
+    var questions: [([Int]?) -> Void] = [], told = 0
+    app.findNewest = { questions.append($0) }
+    app.tell = { _ in told += 1 }
+    func turn() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    app.checkForUpdates()
+    app.checkForUpdates()
+    precondition(questions.count == 1)
+    app.build([])
+    questions[0](nil)
+    turn()
+    precondition(told == 0 && app.panel != nil)
+    app.checkForUpdates()
+    app.hide()
+    turn()
+    precondition(told == 1 && questions.count == 1)
+    app.checkForUpdates()
+    precondition(questions.count == 2)
+    questions[1]([1, 2])
+    turn()
+    precondition(told == 2)
+
+    // while a message is open, the routes' timers and the news about devices go on
+    var fired = false, heard = false, inTime = false
+    app.tell = { _ in
+        _ = Routes.timer(0.01, false) { fired = true }
+        DispatchQueue.main.async { heard = true }
+        let limit = Date(timeIntervalSinceNow: 2)
+        while !(fired && heard), limit > .now { RunLoop.main.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.05)) }
+        inTime = fired && heard
+    }
+    app.checkForUpdates()
+    questions[2](nil)
+    turn()
+    precondition(inTime)
+}

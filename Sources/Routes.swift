@@ -25,6 +25,13 @@ let restartedListener: AudioObjectPropertyListenerProc = { _, _, _, _ in
     /// `waiting`: the app is on the Mac's own output until sound arrives here.
     enum State { case fine, waiting, failed }
 
+    static func timer(_ seconds: Double, _ repeats: Bool, _ act: @escaping @MainActor () -> Void) -> Timer {
+        let timer = Timer(timeInterval: seconds, repeats: repeats) { _ in MainActor.assumeIsolated(act) }
+        // also while a message or a menu is open
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
     /// What it needs from outside, so that the self-check can replace all of it.
     struct World {
         var load: @MainActor () -> [String: Choice]
@@ -35,9 +42,7 @@ let restartedListener: AudioObjectPropertyListenerProc = { _, _, _, _ in
         var route: @MainActor (SoundApp, Speaker, _ plays: Bool, _ report: @escaping @MainActor (RouteEvent) -> Void) -> any Playing
         var watch: @MainActor (Watch, Bool) -> Void
         var now: @MainActor () -> Date = { .now }
-        var timer: @MainActor (Double, _ repeats: Bool, @escaping @MainActor () -> Void) -> Timer = { seconds, repeats, act in
-            Timer.scheduledTimer(withTimeInterval: seconds, repeats: repeats) { _ in MainActor.assumeIsolated(act) }
-        }
+        var timer: @MainActor (Double, _ repeats: Bool, @escaping @MainActor () -> Void) -> Timer = Routes.timer
         /// Looks at every app and the given speakers, then calls back.
         var look: @MainActor (Set<String>, @escaping @MainActor (Scene) -> Void) -> Void
     }
