@@ -1,0 +1,27 @@
+# Audio Switch
+
+> A small, free app for Mac and Windows that switches your sound output or microphone from the keyboard. Open source, MIT licence.
+
+- Hotkey: Control + Option + O on a Mac, Ctrl + Alt + O on Windows. It opens a window in any app. The arrow keys move, and Return or Enter switches.
+- The window also shows the volume of each output.
+- One app can have its own speaker while everything else stays on another. This part is a beta. Browser tabs can't be split between speakers.
+- Mac: needs macOS 14 or later, and 14.2 or later for a speaker for each app.
+- Windows: a beta, for Windows 10 or 11 on Intel or AMD.
+- It isn't notarised by Apple or signed for Windows, so both systems block it the first time. The home page and the guides show how to open it.
+- It goes online only when you press Check for Updates.
+
+## Download
+
+- [Latest release](https://github.com/bernardyamoah/audio-switch/releases/latest)
+- [Mac app](https://github.com/bernardyamoah/audio-switch/releases/latest/download/Audio-Switch-Mac.zip): zip
+- [Windows app](https://github.com/bernardyamoah/audio-switch/releases/latest/download/Audio-Switch-Windows.zip): zip
+
+## Guides
+
+- [Home page](https://audioswitch.bernardyamoah.com/): try the window in the browser, and see how to open the app the first time
+- [Mac guide](https://raw.githubusercontent.com/bernardyamoah/audio-switch/main/README.md): setup, keys, a speaker for each app, limits, building it yourself
+- [Windows guide](https://raw.githubusercontent.com/bernardyamoah/audio-switch/main/windows/README.md): the same for Windows
+
+## Optional
+
+- [Source code](https://github.com/bernardyamoah/audio-switch)
