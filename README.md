@@ -61,7 +61,7 @@ What to know:
 - FaceTime, Zoom, Teams, Webex, Slack, Discord, WhatsApp and other call apps are left out. They remove the echo of their own sound, and that breaks when the sound takes another way. A call in a browser has the same problem if you give the browser a speaker, so set it to Default first.
 - An app that records the Mac's sound, such as OBS, may hear a routed app twice.
 - Outputs made of several devices, such as a Multi-Output Device, can't be chosen for an app.
-- Not tested yet: two apps on speakers of their own at once, browsers, a headset while its microphone is in use, sleep and wake, pressing Don't Allow when macOS asks for the permission, AirPlay speakers, and protected video.
+- Not tested yet: two apps on speakers of their own at once, browsers, a headset while its microphone is in use, AirPlay speakers, and protected video.
 
 ## Build
 
