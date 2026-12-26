@@ -31,6 +31,12 @@ jobs:
         continue-on-error: true
         run: cargo test --locked asks_github -- --ignored --nocapture
 
+      # an experiment, to be removed once the event that each check leaves open is explained
+      - name: Find what leaves a handle open
+        continue-on-error: true
+        timeout-minutes: 8
+        run: cargo test --locked handles_left_open -- --ignored --nocapture
+
       - name: Build
         run: cargo build --release --locked
 
@@ -399,7 +405,20 @@ jobs:
                   Close-Answer $box
               }
               # both run the same code for this
-              if ($name -eq "released") { Test-Part "many checks" { Test-ManyChecks } }
+              if ($name -eq "released") {
+                  Test-Part "many checks" { Test-ManyChecks }
+                  # part of the same experiment: only the menu, closed with Escape
+                  Test-Part "menu only" {
+                      foreach ($count in 5, 20) {
+                          foreach ($n in 1..$count) {
+                              Open-Menu
+                              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
+                              Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close"
+                          }
+                          Write-Held "after $count menus" (Get-Held 5)
+                      }
+                  }
+              }
               Test-Part "window open during a check" {
                   Start-CheckBehindWindow
                   $window = [Win]::Find($none, "AudioSwitchPicker")

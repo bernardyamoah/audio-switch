@@ -138,4 +138,129 @@ mod tests {
         let answer = if newest > own { "there is a newer one" } else { "up to date" };
         println!("RESULT: the newest release is {newest}, this is {own}: {answer}");
     }
+
+    /// An experiment: each check in the app leaves one event open. This tells which part does.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "asks GitHub, for some minutes"]
+    fn handles_left_open() {
+        use std::ffi::c_void;
+        use std::thread::sleep;
+        use std::time::Duration;
+        use windows::Win32::Foundation::*;
+        use windows::Win32::Networking::WinHttp::*;
+        use windows::Win32::System::Com::*;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::{HSTRING, PCWSTR, w};
+
+        const ROUNDS: usize = 20;
+        fn measure(what: &str, mut run: impl FnMut(usize) -> usize) {
+            let count = || {
+                // closing a connection goes on for a while
+                sleep(Duration::from_secs(3));
+                let mut count = 0;
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).unwrap() };
+                count as i64
+            };
+            run(5);
+            let before = count();
+            let worked = run(ROUNDS);
+            println!("RESULT {:+4} handles, {worked} of {ROUNDS} worked: {what}", count() - before);
+        }
+        // as the app does it
+        fn on_new_threads(rounds: usize, com: bool, work: impl Fn() -> bool + Copy + Send + 'static) -> usize {
+            let run = move || unsafe {
+                if com {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                }
+                let worked = work();
+                if com {
+                    CoUninitialize();
+                }
+                worked
+            };
+            (0..rounds).filter(|_| std::thread::spawn(run).join().unwrap()).count()
+        }
+        fn open(access: WINHTTP_ACCESS_TYPE) -> *mut c_void {
+            unsafe { WinHttpOpen(w!("Audio Switch"), access, PCWSTR::null(), PCWSTR::null(), 0) }
+        }
+        fn close(handle: *mut c_void) -> bool {
+            unsafe { WinHttpCloseHandle(handle).is_ok() }
+        }
+        // the steps of newest(), which can stop before the network and can close the connection at once
+        fn request(session: *mut c_void, send: bool, keep_alive: bool) -> bool {
+            unsafe {
+                let none = PCWSTR::null();
+                let server = WinHttpConnect(session, w!("github.com"), INTERNET_DEFAULT_HTTPS_PORT, 0);
+                let path = HSTRING::from(PAGE.strip_prefix("https://github.com").unwrap());
+                let request = WinHttpOpenRequest(server, w!("HEAD"), &path, none, none, std::ptr::null(), WINHTTP_FLAG_SECURE);
+                let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes();
+                let mut worked = WinHttpSetOption(Some(request), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never)).is_ok();
+                if !keep_alive {
+                    let off = WINHTTP_DISABLE_KEEP_ALIVE.to_ne_bytes();
+                    worked &= WinHttpSetOption(Some(request), WINHTTP_OPTION_DISABLE_FEATURE, Some(&off)).is_ok();
+                }
+                if send {
+                    worked &= WinHttpSendRequest(request, None, None, 0, 0, 0).is_ok()
+                        && WinHttpReceiveResponse(request, std::ptr::null_mut()).is_ok();
+                }
+                close(request) && close(server) && worked
+            }
+        }
+        fn whole(access: WINHTTP_ACCESS_TYPE, send: bool, keep_alive: bool) -> bool {
+            let session = open(access);
+            let worked = request(session, send, keep_alive);
+            close(session) && worked
+        }
+        fn message(style: MESSAGEBOX_STYLE) -> bool {
+            const TITLE: PCWSTR = w!("Audio Switch handle test");
+            unsafe extern "system" fn close_it(_: HWND, _: u32, _: usize, _: u32) {
+                if let Ok(window) = unsafe { FindWindowW(w!("#32770"), TITLE) } {
+                    let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                }
+            }
+            unsafe {
+                let timer = SetTimer(None, 0, 100, Some(close_it));
+                let answer = MessageBoxW(None, w!("This closes by itself."), TITLE, style | MB_SETFOREGROUND);
+                KillTimer(None, timer).is_ok() && answer == IDOK
+            }
+        }
+        const AUTO: WINHTTP_ACCESS_TYPE = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+
+        measure("a. a thread that does nothing", |rounds| on_new_threads(rounds, false, || true));
+        measure("a2. the same with COM", |rounds| on_new_threads(rounds, true, || true));
+        measure("b. newest() on new threads with COM, as in the app", |rounds| on_new_threads(rounds, true, || newest().is_some()));
+        measure("b2. the same without COM", |rounds| on_new_threads(rounds, false, || newest().is_some()));
+        measure("b3. the same as b, but each thread waits a second before it ends", |rounds| {
+            on_new_threads(rounds, true, || {
+                let worked = newest().is_some();
+                sleep(Duration::from_secs(1));
+                worked
+            })
+        });
+        measure("c. newest() again and again on one thread", |rounds| {
+            std::thread::spawn(move || (0..rounds).filter(|_| newest().is_some()).count()).join().unwrap()
+        });
+        measure("d. only a session, automatic proxy", |rounds| on_new_threads(rounds, true, || close(open(AUTO))));
+        measure("d2. only a session, no proxy", |rounds| on_new_threads(rounds, true, || close(open(WINHTTP_ACCESS_TYPE_NO_PROXY))));
+        measure("d3. session, connection and request, nothing sent", |rounds| on_new_threads(rounds, true, || whole(AUTO, false, true)));
+        measure("e. a message box as in the app", |rounds| (0..rounds).filter(|_| message(MB_ICONINFORMATION)).count());
+        measure("e2. the same without its icon and sound", |rounds| (0..rounds).filter(|_| message(MESSAGEBOX_STYLE(0))).count());
+        measure("f. possible fix: the whole request, no proxy", |rounds| {
+            on_new_threads(rounds, true, || whole(WINHTTP_ACCESS_TYPE_NO_PROXY, true, true))
+        });
+        measure("f2. possible fix: the whole request, the proxy set for WinHTTP", |rounds| {
+            on_new_threads(rounds, true, || whole(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, true, true))
+        });
+        measure("f3. possible fix: the whole request, connection not kept alive", |rounds| {
+            on_new_threads(rounds, true, || whole(AUTO, true, false))
+        });
+        // a pointer cannot go to another thread, a number can
+        let session = open(AUTO) as usize;
+        measure("f4. possible fix: one session for all, connection not kept alive", |rounds| {
+            on_new_threads(rounds, true, move || request(session as _, true, false))
+        });
+        close(session as _);
+    }
 }
