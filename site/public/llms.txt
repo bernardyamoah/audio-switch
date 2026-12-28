@@ -13,7 +13,7 @@
 ## Download
 
 - [Latest release](https://github.com/bernardyamoah/audio-switch/releases/latest)
-- [Mac app](https://github.com/bernardyamoah/audio-switch/releases/latest/download/Audio-Switch-Mac.zip): zip
+- [Mac app](https://github.com/bernardyamoah/audio-switch/releases/latest/download/Audio-Switch-Mac.dmg): disk image
 - [Windows app](https://github.com/bernardyamoah/audio-switch/releases/latest/download/Audio-Switch-Windows.zip): zip
 
 ## Guides
