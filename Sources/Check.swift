@@ -582,8 +582,132 @@ import CoreAudio
     precondition(fake.live.isEmpty && fake.watched.isEmpty)
 }
 
+/// The icon says what a device is, not how it is connected.
+@MainActor func checkIcons() {
+    let headphones = kAudioStreamTerminalTypeHeadphones, speaker = kAudioStreamTerminalTypeSpeaker, screen = kAudioStreamTerminalTypeHDMI
+    // the Mac's own speakers ("ispk"), and its headphone socket on newer and on older Macs ("hdpn", or "espk" for speakers in it)
+    precondition(!isHeadphones(.builtIn, source: 0x6973_706B, ends: [0x0301]) && isHeadphones(.builtIn, source: 0, ends: [0x0302]))
+    precondition(isHeadphones(.builtIn, source: 0x6864_706E, ends: [0x0301]) && !isHeadphones(.builtIn, source: 0x6573_706B, ends: [0x0302]))
+    // USB headphones and headsets; speakers, a screen, and one that says nothing
+    for end in [headphones, 0x0302, 0x0402] { precondition(isHeadphones(.other, source: 0, ends: [end])) }
+    for ends in [[speaker], [0x0301], [screen], [0], []] { precondition(!isHeadphones(.other, source: 0, ends: ends)) }
+    // over Bluetooth, one that says nothing is worn
+    for ends in [[headphones], [0], []] { precondition(isHeadphones(.bluetooth, source: 0, ends: ends)) }
+    precondition(!isHeadphones(.bluetooth, source: 0, ends: [speaker]))
+
+    // the report comes later, and turns only the output it names into a speaker
+    let worn = Device(side: .output, audio: 1, name: "A", kind: .bluetooth, isCurrent: true, isHeadphones: true, bluetooth: "A")
+    let microphone = Device(side: .input, audio: 1, name: "A", kind: .bluetooth, isCurrent: true, bluetooth: "A"), picker = Picker([worn, microphone]) { _ in }
+    func icons() -> [Solar] { picker.rows.map(picker.icon) }
+    precondition(icons() == [.headphones, .microphone])
+    picker.speakers = ["B"]
+    precondition(icons() == [.headphones, .microphone])
+    picker.speakers = ["A"]
+    precondition(icons() == [.speaker, .microphone] && picker.icon(.follow) == .volume)
+    precondition(Device(side: .output, audio: 2, name: "B", kind: .builtIn, isCurrent: false).icon == .laptop)
+    precondition(Device(side: .output, audio: 2, name: "B", kind: .builtIn, isCurrent: false, isHeadphones: true).icon == .headphones)
+    precondition(Device(side: .output, audio: 2, name: "B", kind: .other, isCurrent: false).icon == .speaker)
+}
+
+/// Batteries from the Bluetooth report, and from the list of accessories where the report has none.
+@MainActor func checkBatteries() {
+    func part(_ name: String, _ level: Int, _ part: String = "Single", of full: Int = 100, by way: String = "Bluetooth", isPresent: Bool = true) -> String {
+        let source: [String: Any] = ["Name": name, "Current Capacity": level, "Max Capacity": full, "Part Identifier": part, "Transport Type": way, "Is Present": isPresent]
+        return String(decoding: try! PropertyListSerialization.data(fromPropertyList: source, format: .xml, options: 0), as: UTF8.self)
+    }
+    func levels(_ parts: String...) -> [String: Int] { accessories(in: Data(parts.joined().utf8)) }
+    precondition(levels(part("Mac", 100, by: "Internal"), part("A", 70), part("B & <C>", 30, of: 60)) == ["A": 70, "B & <C>": 50])
+    // the lower earbud, never the case
+    precondition(levels(part("A", 60, "Left"), part("A", 55, "Right"), part("A", 10, "Case")) == ["A": 55] && levels(part("A", 10, "Case")).isEmpty)
+    // two of one name, impossible values, and one that is away
+    precondition(levels(part("A", 60), part("A", 20)).isEmpty && levels(part("A", 101), part("B", -1), part("C", 5, of: 0), part("D", 5, isPresent: false)).isEmpty)
+    // nothing, nonsense, and a list that breaks off
+    precondition(levels().isEmpty && levels("</plist></plist>no").isEmpty && levels(part("A", 70), String(part("B", 60).dropLast(60))) == ["A": 70])
+
+    func report(_ devices: String...) -> String { #"{"SPBluetoothDataType":[{"device_connected":[\#(devices.joined(separator: ","))]}]}"# }
+    let own = #"{"A":{"device_address":"a1","device_batteryLevelMain":"80%"}}"#, none = #"{"B":{"device_address":"b1"}}"#, same = #"{"B":{"device_address":"b2","device_batteryLevelMain":"40%"}}"#
+    precondition(unmeasured(in: Data(report(own, none).utf8)) == ["B": "B1"] && unmeasured(in: Data(report(none, same).utf8)).isEmpty && unmeasured(in: Data()).isEmpty)
+    precondition(batteries(in: Data(report(#"{"A":{"device_address":"a1","device_batteryLevelMain":"101%"}}"#).utf8)).isEmpty)
+
+    func picker(_ addresses: String...) -> Picker {
+        Picker(addresses.map { Device(side: .output, audio: 4_000_000_000, name: $0, kind: .virtual, isCurrent: false, bluetooth: $0) }) { _ in }
+    }
+    /// What the window shows once `isDone`, with these two tools.
+    func read(_ report: [String], _ list: [String], until isDone: (Picker) -> Bool) -> [String: Int] {
+        let picker = picker("A1", "B1"), limit = Date(timeIntervalSinceNow: 5)
+        picker.readBluetooth(report, list)
+        while !isDone(picker), limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        precondition(isDone(picker))
+        // closing ends a stuck one, and nothing comes after it
+        let (tool, shown) = (picker.reader, picker.batteries)
+        picker.stop()
+        while tool?.isRunning == true, limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        precondition(tool?.isRunning != true && picker.reader == nil && picker.batteries == shown)
+        return shown
+    }
+    let both = ["/bin/echo", report(own, none)], list = ["/bin/echo", part("A", 10) + part("B", 70)], stuck = ["/bin/sleep", "60"]
+    // the report's own level wins
+    precondition(read(both, list) { $0.batteries.count == 2 } == ["A1": 80, "B1": 70])
+    // a second tool that is stuck, fails or is missing leaves the first one's result
+    for bad in [stuck, ["/usr/bin/false"], ["/no/such/tool"]] { precondition(read(both, bad) { !$0.batteries.isEmpty } == ["A1": 80]) }
+    precondition(read(stuck, list) { $0.reader?.isRunning == true }.isEmpty)
+    // one without a level that is not in the window, such as a keyboard, does not start the second tool
+    let alone = picker("A1"), limit = Date(timeIntervalSinceNow: 5)
+    alone.readBluetooth(both, stuck)
+    let first = alone.reader
+    while alone.batteries.isEmpty, limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    precondition(alone.batteries == ["A1": 80] && first != nil && alone.reader === first)
+    alone.stop()
+}
+
+/// An app that never reads or writes the user's own choice.
+@MainActor func appToCheck(_ design: Design) -> AppDelegate {
+    let app = AppDelegate()
+    (app.readDesign, app.writeDesign) = ({ design.rawValue }, { _ in })
+    return app
+}
+
+/// The choice of the design: what is stored, the tick in the menu, and the next window.
+@MainActor func checkDesign() {
+    let app = AppDelegate()
+    var stored: String?
+    (app.readDesign, app.writeDesign) = ({ stored }, { stored = $0 })
+    func ticked() -> [String] { app.designItem().submenu!.items.filter { $0.state == .on }.map(\.title) }
+    precondition(app.design == .new && ticked() == ["New"] && app.designItem().submenu!.items.map(\.title) == ["New", "Classic"])
+    stored = "from a later version"
+    precondition(app.design == .new && ticked() == ["New"])
+    app.build([])
+    // the ticked one again: the window stays, and nothing is stored
+    app.chooseDesign(app.designItem().submenu!.items[0])
+    precondition(app.panel != nil && !(app.panel is ClassicPanel) && stored == "from a later version")
+    // it closes the open window, and the next one has the other look
+    app.chooseDesign(app.designItem().submenu!.items[1])
+    precondition(app.panel == nil && stored == "classic" && app.design == .classic && ticked() == ["Classic"])
+    app.build([])
+    precondition(app.panel is ClassicPanel && app.panel?.stage == nil && app.panel?.hasShadow == true)
+    app.chooseDesign(app.designItem().submenu!.items[0])
+    precondition(app.panel == nil && stored == "new" && app.design == .new)
+
+    // batteries and apps in the same turn: the list shows both, whichever came first
+    func seen(_ changes: [(Panel) -> Void]) -> Data? {
+        let picker = Picker([Device(side: .output, audio: 1, name: "A", kind: .virtual, isCurrent: true, bluetooth: "A")]) { _ in }
+        let panel = ClassicPanel(picker, hotkey: true, on: NSRect(x: 0, y: 0, width: 1440, height: 900)) {}, view = panel.contentView!
+        changes.forEach { $0(panel) }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+        guard let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: picture)
+        picker.stop()
+        return picture.tiffRepresentation
+    }
+    let battery: (Panel) -> Void = { $0.picker.batteries = ["A": 80] }, apps: (Panel) -> Void = { $0.show([AppRow(app: SoundApp(key: "a", name: "A"), name: "A")]) }
+    let both = seen([apps, battery])
+    precondition(both != nil && seen([battery, apps]) == both && seen([apps]) != both)
+}
+
 /// Both views, driven by keys and clicks.
-@MainActor func checkWindow() {
+@MainActor func checkWindow(_ design: Design) {
+    let isList = design == .classic
     // Finder is on every Mac; an app that isn't there gets the drawn icon
     precondition(appIcon("com.apple.finder") != nil && appIcon("no.such.app") == nil)
     func output(_ audio: UInt32, _ name: String, current: Bool = false, combined: Bool = false) -> Device {
@@ -591,7 +715,7 @@ import CoreAudio
     }
     let all = [output(1, "Desk", current: true), output(2, "Phones"), output(4, "Both", combined: true),
                Device(side: .input, audio: 5, name: "Mic", kind: .other, isCurrent: true, uid: "5")]
-    let fake = FakeWorld(), app = AppDelegate()
+    let fake = FakeWorld(), app = appToCheck(design)
     [1, 2].forEach { fake.plug($0) }
     fake.play("Music", [10])
     fake.play("Quiet", [11], playing: false)
@@ -604,9 +728,17 @@ import CoreAudio
             app.panel?.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: held, keyCode: key)!)
         }
     }
-    let up: UInt16 = 126, enter: UInt16 = 36, esc: UInt16 = 53, delete: UInt16 = 51
+    let up: UInt16 = 126, down: UInt16 = 125, left: UInt16 = 123, right: UInt16 = 124, enter: UInt16 = 36, esc: UInt16 = 53, delete: UInt16 = 51
+    let next = isList ? down : right, before = isList ? up : left
+    // the new one hangs over the menu bar
+    func isAtRest(_ panel: Panel) -> Bool { isList ? panel.level == .floating : panel.level > .statusBar }
 
     var (panel, picker) = open()
+    // also while it is brought to the front
+    panel.settling = true
+    precondition(isAtRest(panel))
+    panel.settling = false
+    precondition(isAtRest(panel) && picker.isList == isList)
     precondition(picker.sections.map(\.title) == ["Output", "Input", "Apps"] && picker.current?.name == "Phones" && picker.action == "Use for Output")
     precondition(picker.sections[2].rows.map(\.name) == ["Gone", "Music", "Quiet"] && picker.details(picker.sections[2].rows[0]) == ["set to Not connected"])
     picker.search = "app mus"
@@ -621,26 +753,59 @@ import CoreAudio
     precondition(picker.picking != nil)
     press(delete)
     precondition(picker.picking == nil && picker.current?.name == "Music")
-    press(up, up, up, up)
+    press(before, before, before, before)
     precondition(picker.current?.name == "Phones")
+    if isList {
+        // one below the other, and left and right are for the text
+        press(left, right, right)
+        precondition(picker.current?.name == "Phones")
+        press(down)
+        precondition(picker.current?.name == "Both")
+        press(up, up, up)
+        precondition(picker.current?.name == "Quiet")
+        press(down, down)
+    } else {
+        // the grid: up and down keep the column as far as the line goes, and go round at the ends
+        precondition(picker.lines.map { $0.map(\.name) } == [["Desk", "Phones", "Both"], ["Mic"], ["Gone", "Music", "Quiet"]])
+        precondition(picker.sections.map { Picker.lines($0.rows).count } == [1, 1, 1])
+        press(down)
+        precondition(picker.current?.name == "Mic")
+        press(down)
+        precondition(picker.current?.name == "Gone")
+        press(right, down)
+        precondition(picker.current?.name == "Phones")
+        press(up)
+        precondition(picker.current?.name == "Music")
+        press(down)
+    }
 
     // the first time, macOS's question is explained before anything exists
+    let field = panel.field
+    func turn() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
     picker.search = "music"
     press(enter)
+    turn()
+    // the keys go to the same field in every view
+    precondition(field != nil && picker.picking != nil && panel.field === field)
     picker.search = "phones"
     // long after the view turned, so that only the message can stop the click below
     RunLoop.main.run(until: Date(timeIntervalSinceNow: NSEvent.doubleClickInterval + 0.05))
     press(enter)
     precondition(picker.message?.action == "Continue" && fake.live.isEmpty && fake.saved.count == 1)
-    // the second half of a double click may not skip the explanation
+    turn()
+    precondition(panel.field === field)
+    // the second half of a double click may not skip the explanation, nor take it away
     picker.click(nil)
+    picker.clickBack()
     precondition(picker.message?.action == "Continue" && fake.live.isEmpty)
     press(esc)
     precondition(picker.message == nil && picker.picking != nil)
     press(enter, enter)
+    // lower, so that macOS's question is not behind it
+    precondition(panel.level == .floating)
     precondition(picker.waiting == "Music" && panel.settling && fake.live.count == 1 && !fake.live[0].plays && picker.action == nil)
     press(esc)
-    precondition(picker.waiting == nil && fake.live.isEmpty && fake.saved["Music"] == nil && app.panel === panel)
+    precondition(picker.waiting == nil && fake.live.isEmpty && fake.saved["Music"] == nil && app.panel === panel && isAtRest(panel))
     press(enter, enter)
     fake.pass(2)
     precondition(app.panel == nil && fake.live.count == 1 && fake.live[0].plays && fake.saved["Music"]?.speaker == "2")
@@ -659,6 +824,27 @@ import CoreAudio
 
     // now it says so, and Default undoes it
     (panel, picker) = open()
+    // cards that come back under a resting pointer are not picked by it, only once it moves
+    var mouse = NSPoint(x: -5000, y: 0)
+    picker.mouse = { mouse }
+    let chosen = picker.highlighted
+    picker.problem = "Something"
+    // in the list Return would use the row, which is still there
+    if isList { press(down, up) } else { press(enter) }
+    precondition(picker.problem == nil)
+    picker.hover(picker.rows[0])
+    precondition(picker.highlighted == chosen && picker.rows[0].id != chosen)
+    mouse.x += 1
+    picker.hover(picker.rows[0])
+    // only the keys scroll to a card
+    precondition(picker.highlighted == picker.rows[0].id && picker.isPointed)
+    press(next)
+    // nor may a card take it by moving under a resting pointer
+    let byKey = picker.highlighted
+    picker.hover(picker.rows[0])
+    precondition(picker.highlighted == byKey && picker.rows[0].id != byKey)
+    precondition(!picker.isPointed)
+    press(before)
     precondition(picker.sections[2].rows.map { picker.details($0) } == [["set to Not connected"], ["set to Phones"], ["set to Default"]])
     picker.search = "music"
     press(enter)
@@ -674,13 +860,16 @@ import CoreAudio
     picker.search = "quiet"
     press(enter, enter)
     precondition(picker.problem?.contains("Play something") == true && fake.live.isEmpty)
+    // nor may it take away what went wrong
+    picker.click(nil)
+    precondition(picker.problem != nil)
     press(esc)
     picker.search = "music"
     press(enter)
     picker.search = "phones"
     press(enter, enter)
     fake.pass(60)
-    precondition(picker.message?.action == "Open System Settings" && fake.live.isEmpty && fake.saved.isEmpty)
+    precondition(picker.message?.action == "Open Settings" && fake.live.isEmpty && fake.saved.isEmpty)
     press(esc, esc, esc, esc)
     precondition(app.panel == nil && app.routes!.exists == (0, 0, false))
     // the hotkey closes it while macOS still asks: nothing is left
@@ -692,6 +881,97 @@ import CoreAudio
     precondition(fake.live.count == 1 && panel.settling)
     app.hide()
     precondition(fake.live.isEmpty && fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
+}
+
+/// Each group starts a line of its own, and what is left on the screen when the window closes.
+@MainActor func checkLeaving() {
+    func device(_ audio: UInt32, _ side: Side) -> Device { Device(side: side, audio: 4_000_000_000 + audio, name: "\(side.title) \(audio)", kind: .virtual, isCurrent: audio == 1) }
+    let all = (1...4).map { device($0, .output) } + (1...2).map { device($0, .input) }
+    let many = Picker(all) { _ in }
+    many.show([AppRow(app: SoundApp(key: "a", name: "A"), name: "A")])
+    precondition(many.lines.map(\.count) == [3, 1, 2, 1])
+    // VoiceOver hears all that a card shows, each thing once
+    let headphones = Device(side: .output, audio: 1, name: "B", kind: .bluetooth, isCurrent: true, volume: 60, bluetooth: "A")
+    many.batteries = ["A": 80]
+    precondition(many.details(.device(headphones)) == ["in use", "battery 80%", "volume 60%"])
+    many.search = "input"
+    precondition(many.lines.map(\.count) == [2] && many.sections.map(\.title) == ["Input"])
+    many.stop()
+
+    // a view that comes back while it is still leaving: the shell has its height again
+    func height(_ panel: Panel, after seconds: Double) -> Double {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        return panel.stage!.height
+    }
+    let again = Picker(all) { _ in }, shown = Panel(again) {}, stage = shown.stage!
+    again.show([AppRow(app: SoundApp(key: "a", name: "A"), name: "A")])
+    // the keys go to the field while nothing can be seen yet
+    precondition(stage.shown == 0 && shown.makeFirstResponder(shown.field) && shown.firstResponder is NSTextView)
+    (shown.firstResponder as? NSTextView)?.insertText("zzz", replacementRange: NSRange(location: NSNotFound, length: 0))
+    precondition(again.search == "zzz")
+    again.search = ""
+    stage.open()
+    let full = height(shown, after: 0.8), middle = shown.frame.width / 2, top = shown.frame.height, side = Style.width / 2 + Style.ear / 2
+    // beside the shell there is only shadow, except for the ears
+    precondition(shown.isInside(NSPoint(x: middle, y: top - full + 1)) && !shown.isInside(NSPoint(x: middle, y: top - full - 1)))
+    precondition(shown.isInside(NSPoint(x: middle + side, y: top - 5)) && !shown.isInside(NSPoint(x: middle + side, y: top - 100)))
+    again.search = "zzz"
+    precondition(height(shown, after: 0.05) < full)
+    again.search = ""
+    precondition(height(shown, after: 0.5) == full, "search: \(stage.height), not \(full)")
+    again.search = "apps"
+    let found = height(shown, after: 0.5)
+    again.confirm()
+    precondition(again.picking != nil && height(shown, after: 0.05) != found)
+    precondition(again.back() && height(shown, after: 0.5) == full, "back: \(stage.height), not \(full)")
+    again.problem = "Something"
+    precondition(height(shown, after: 0.05) < full)
+    again.confirm()
+    precondition(height(shown, after: 0.5) == full, "problem: \(stage.height), not \(full)")
+    again.stop()
+
+    // the window is gone at once, and what plays its closing takes no keys or clicks and is gone soon, or when the next one opens
+    let app = appToCheck(.new)
+    app.isOnScreen = { _ in true }
+    func wait(_ isDone: () -> Bool) {
+        let limit = Date(timeIntervalSinceNow: 5)
+        while !isDone(), limit > .now { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+        precondition(isDone())
+    }
+    for opensAgain in [false, true, false] {
+        weak var panel: Panel?
+        weak var picker: Picker?
+        weak var stage: Stage?
+        weak var leaving: Leaving?
+        autoreleasepool {
+            app.build(all)
+            (panel, picker, stage) = (app.panel, app.panel?.picker, app.panel?.stage)
+            panel?.contentView?.layoutSubtreeIfNeeded()
+            panel?.stage?.open()
+            precondition(stage!.progress == 1 && stage!.height > 300)
+            app.hide()
+            leaving = app.leaving
+            precondition(app.panel == nil && volumeChanged == nil && stage?.progress == (Motion.isReduced ? 1 : 0) && stage?.shown == 0)
+            // its ring goes on
+            @MainActor func ping(in view: NSView) -> PingView? { view as? PingView ?? view.subviews.compactMap(ping).first }
+            precondition(leaving?.contentView.flatMap(ping).map { $0.frame.size == Ping.size && ($0.ring.animationKeys() ?? []).isEmpty == Motion.isReduced } == true)
+            precondition(leaving?.contentView != nil && leaving?.canBecomeKey == false && leaving?.ignoresMouseEvents == true && leaving?.canHide == false)
+            if opensAgain {
+                app.build(all)
+                precondition(app.leaving == nil && app.panel != nil)
+            }
+        }
+        wait { panel == nil && picker == nil && stage == nil && leaving == nil && app.leaving == nil }
+        if opensAgain {
+            // the end of the first closing leaves the new window alone
+            precondition(app.panel != nil)
+            app.isOnScreen = { _ in false }
+            app.hide()
+            precondition(app.leaving == nil)
+            app.isOnScreen = { _ in true }
+        }
+    }
 }
 
 /// Reading and comparing versions, and when the answer is told. Never goes online.
@@ -709,51 +989,62 @@ import CoreAudio
     precondition(!isLater([1, 1], than: [1, 1, 0]) && !isLater([1, 1, 0], than: [1, 1]) && !isLater([1, 1], than: [1, 1]))
 
     let newer = UpdateAnswer(newest: [1, 2], own: [1, 1]), same = UpdateAnswer(newest: [1, 1], own: [1, 1]), failed = UpdateAnswer(newest: nil, own: [1, 1])
-    precondition(newer.title == "Audio Switch 1.2 is available" && newer.text == "You have 1.1." && newer.isNewer)
+    precondition(newer.title == "Audio Switch 1.2 is ready" && newer.text == "You have 1.1." && newer.isNewer)
     precondition(same.title == "Audio Switch is up to date" && same.text == "You have 1.1." && !same.isNewer && UpdateAnswer(newest: [1, 0], own: [1, 1]) == same)
     precondition(failed.title == "Could not check for updates" && !failed.isNewer && UpdateAnswer(newest: [1, 2], own: nil) == failed)
 
-    // Return opens nothing, Esc is Later, and an open message does not stop a logout
-    for (answer, keys) in [(newer, ["", "\u{1b}"]), (same, ["\r"]), (failed, ["\r"])] {
-        let alert = updateAlert(answer)
-        alert.layout()
-        precondition(alert.buttons.map(\.keyEquivalent) == keys && !alert.window.preventsApplicationTerminationWhenModal)
-    }
+    Design.allCases.forEach(checkAnswer)
+}
 
-    // one question at a time, and the answer waits for the device window to close
-    let app = AppDelegate()
-    var questions: [([Int]?) -> Void] = [], told = 0
+/// One question at a time, and the answer waits for the device window to close.
+@MainActor func checkAnswer(_ design: Design) {
+    let failed = UpdateAnswer(newest: nil, own: nil), app = appToCheck(design)
+    var questions: [([Int]?) -> Void] = [], told = 0, settled = 0, pages: [URL] = []
     app.findNewest = { questions.append($0) }
-    app.tell = { _ in told += 1 }
-    func turn() { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    app.present = { _ in told += 1 }
+    app.settle = { _ in settled += 1 }
+    app.browse = { pages.append($0) }
+    func turn(_ seconds: Double = 0.05) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
+    func press(_ key: UInt16) {
+        app.panel?.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: key)!)
+    }
+    let enter: UInt16 = 36, esc: UInt16 = 53
     app.checkForUpdates()
     app.checkForUpdates()
     precondition(questions.count == 1)
     app.build([])
     questions[0](nil)
     turn()
-    precondition(told == 0 && app.panel != nil)
+    precondition(told == 0 && app.panel != nil && app.panel?.picker.message == nil)
     app.checkForUpdates()
     app.hide()
     turn()
-    precondition(told == 1 && questions.count == 1)
+    precondition(told == 1 && settled == 1 && questions.count == 1 && app.panel?.picker.message?.title == failed.title && app.panel?.picker.action == "OK")
+    press(enter)
+    precondition(app.panel == nil)
+
+    // Return opens nothing, and Esc is Later
     app.checkForUpdates()
     precondition(questions.count == 2)
-    questions[1]([1, 2])
+    questions[1]([99])
     turn()
-    precondition(told == 2)
+    precondition(told == 2 && app.panel?.picker.message?.action == "Download")
+    press(enter)
+    precondition(app.panel != nil && pages.isEmpty)
+    press(esc)
+    precondition(app.panel == nil && pages.isEmpty)
 
-    // while a message is open, the routes' timers and the news about devices go on
-    var fired = false, heard = false, inTime = false
-    app.tell = { _ in
-        _ = Routes.timer(0.01, false) { fired = true }
-        DispatchQueue.main.async { heard = true }
-        let limit = Date(timeIntervalSinceNow: 2)
-        while !(fired && heard), limit > .now { RunLoop.main.run(mode: .modalPanel, before: Date(timeIntervalSinceNow: 0.05)) }
-        inTime = fired && heard
-    }
+    // a click opens the page, but not the second half of a double click; the routes' timers and the news about devices go on meanwhile
+    var fired = false, heard = false
     app.checkForUpdates()
-    questions[2](nil)
+    questions[2]([99])
     turn()
-    precondition(inTime)
+    _ = Routes.timer(0.01, false) { fired = true }
+    DispatchQueue.main.async { heard = true }
+    app.panel?.picker.click(nil)
+    precondition(pages.isEmpty)
+    turn(NSEvent.doubleClickInterval + 0.05)
+    precondition(fired && heard)
+    app.panel?.picker.click(nil)
+    precondition(app.panel == nil && pages == [newestRelease])
 }

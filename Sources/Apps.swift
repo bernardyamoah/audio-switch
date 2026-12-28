@@ -30,7 +30,7 @@ private let callApps: Set = [
 // Safari's sound comes from a process of macOS itself, and only this undocumented call says it is Safari's. Without it, Safari is left out.
 private let responsible = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid").map { unsafeBitCast($0, to: (@convention(c) (pid_t) -> pid_t).self) }
 
-private func list(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
+func list(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
     var size: UInt32 = 0, at = address(selector, scope)
     guard AudioObjectGetPropertyDataSize(object, &at, 0, nil, &size) == noErr, size > 0 else { return [] }
     var all = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
