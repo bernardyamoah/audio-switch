@@ -2,10 +2,18 @@ import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
 
+/// How the window looks. The menu of the icon has the choice.
+enum Design: String, CaseIterable {
+    case new, classic
+    var title: String { self == .new ? "New" : "Classic" }
+}
+
 /// The menu bar icon, the hotkey, and the window while it is open.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private(set) var panel: Panel?
+    private(set) var panel: Panel? { didSet { if panel != nil { endLeaving() } } }
+    /// The last window, while its closing is still to be seen.
+    private(set) var leaving: Leaving?
     private var closed = Date.distantPast
     private var hotkey = false
     /// Apps with their own speaker. macOS before 14.2 cannot do it, and then the window has no apps.
@@ -17,7 +25,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
     var findNewest: (@escaping @MainActor ([Int]?) -> Void) -> Void = { done in Task { await done(newestVersion()) } }
-    var tell: @MainActor (UpdateAnswer) -> Void = tellUpdate
+    // the self-check leaves the user's settings alone, puts nothing on the screen and opens no page
+    var readDesign: () -> String? = { UserDefaults.standard.string(forKey: "design") }
+    var writeDesign: (String) -> Void = { UserDefaults.standard.set($0, forKey: "design") }
+    var design: Design { readDesign().flatMap(Design.init) ?? .new }
+    var present: (Panel) -> Void = { panel in
+        NSApp.unhideWithoutActivation()
+        panel.makeKeyAndOrderFront(nil)
+        panel.stage?.open()
+    }
+    var isOnScreen: (Panel) -> Bool = { $0.isVisible }
+    /// The focus may still be passed around for a moment, after an opening from Finder or Spotlight or a click in another app.
+    var settle: (Panel) -> Void = { panel in
+        // macOS's question has the focus then, and the window is protected until it is answered
+        guard panel.picker.waiting == nil else { return }
+        panel.settling = true
+        NSApp.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak panel] in
+            guard let panel, panel.isVisible, panel.picker.waiting == nil else { return }
+            if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
+            panel.settling = false
+        }
+    }
+    var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private var isChecking = false, answer: UpdateAnswer?
     // lazy, so that the self-check adds no icon
     private lazy var icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -26,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerKey()
         if #available(macOS 14.2, *) { routes = Routes(.real) }
         NSApp.mainMenu = editMenu()
-        let image = Solar.speaker.image(18)
+        let image = Solar.speaker.image(18, line: 1.9)
         image.accessibilityDescription = "Audio Switch"
         icon.button?.image = image
         icon.button?.toolTip = hotkey ? "Audio Switch (⌃⌥O)" : "Audio Switch (another app uses ⌃⌥O)"
@@ -72,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let open = menu.addItem(withTitle: "Open", action: #selector(show), keyEquivalent: hotkey ? "o" : "")
         open.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(designItem())
         let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let update = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
@@ -81,6 +112,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         icon.menu = menu
         icon.button?.performClick(nil)
         icon.menu = nil
+    }
+
+    func designItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Design", action: nil, keyEquivalent: ""), choices = NSMenu()
+        for one in Design.allCases {
+            let choice = choices.addItem(withTitle: one.title, action: #selector(chooseDesign), keyEquivalent: "")
+            (choice.target, choice.representedObject, choice.state) = (self, one.rawValue, one == design ? .on : .off)
+        }
+        item.submenu = choices
+        return item
+    }
+    /// For the next opening. The one already ticked changes nothing.
+    @objc func chooseDesign(_ choice: NSMenuItem) {
+        guard let name = choice.representedObject as? String, name != design.rawValue else { return }
+        writeDesign(name)
+        hide()
     }
 
     @objc private func toggleLogin() {
@@ -112,9 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Not while the device window is open: a message would close it.
+    /// Not while the window is open: it would take the place of the cards.
     private func tellAnswer() {
-        // in a turn of its own, after any menu or other message. Inside the main queue it would hold up the news about devices.
+        // in a turn of its own, after any menu or other message
         RunLoop.main.perform(inModes: [.default]) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.panel == nil, let answer = self.answer else { return }
@@ -123,6 +170,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.isChecking = false
             }
         }
+    }
+
+    /// In a window without devices, so that nothing is looked for. It closes with the message.
+    private func tell(_ answer: UpdateAnswer) {
+        let panel = window(Picker([]) { _ in })
+        let leave: () -> Void = { [weak self] in self?.hide() }
+        panel.picker.message = if answer.isNewer {
+            Message(title: answer.title, text: answer.text, action: "Download", run: { [weak self] in
+                self?.hide()
+                self?.browse(newestRelease)
+            }, other: "Later", onlyClick: true, leave: leave)
+        } else { Message(title: answer.title, text: answer.text, action: "OK", run: leave, other: nil, leave: leave) }
+        self.panel = panel
+        present(panel)
+        settle(panel)
     }
 
     func toggle() { if panel == nil { show() } else { hide() } }
@@ -136,28 +198,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard panel == nil else { return }
         build(Side.allCases.flatMap(devices))
-        NSApp.unhideWithoutActivation()
-        panel?.makeKeyAndOrderFront(nil)
+        if let panel { present(panel) }
     }
 
-    /// For an opening from Finder or Spotlight, which may still pass the focus around for a moment.
+    /// For an opening from Finder or Spotlight.
     private func showInFront() {
         show()
-        guard let panel else { return }
-        panel.settling = true
-        NSApp.activate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak panel] in
-            guard let panel, panel.isVisible else { return }
-            if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
-            panel.settling = false
-        }
+        if let panel { settle(panel) }
+    }
+
+    private func window(_ picker: Picker) -> Panel {
+        let done: () -> Void = { [weak self] in self?.hide() }
+        return design == .classic ? ClassicPanel(picker, hotkey: hotkey, done: done) : Panel(picker, done: done)
     }
 
     func build(_ all: [Device]) {
-        let picker = Picker(all, hotkey: hotkey) { [weak self] in self?.choose($0) }
-        panel = Panel(picker) { [weak self] in self?.hide() }
-        // weak: they may arrive after the window has closed
-        if all.contains(where: { $0.kind == .bluetooth }) { picker.reader = batteries { [weak picker] in picker?.batteries = $0 } }
+        let picker = Picker(all) { [weak self] in self?.choose($0) }
+        panel = window(picker)
+        if all.contains(where: { $0.kind == .bluetooth }) { picker.readBluetooth() }
         guard routes != nil else { return }
         picker.assign = { [weak self] in self?.assign($0, $1) }
         picker.cancel = { [weak self] closing in
@@ -205,15 +263,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !routes.isAllowed, row.app.playsOn != [device.audio] else { return send(row, to: device, first: false) }
         guard !row.app.playing.isEmpty else { return picker.problem = "Play something in \(row.name), then open this again." }
         picker.message = Message(
-            title: "macOS will ask for your permission",
-            text: "To play \(row.name) on another speaker, Audio Switch has to receive its sound. macOS calls this recording audio. Nothing is saved or sent.",
+            title: "Play \(row.name) on another speaker?",
+            text: "Audio Switch has to receive its sound. macOS calls this recording audio. Nothing is saved or sent.",
             action: "Continue") { [weak self] in self?.send(row, to: device, first: true) }
     }
 
     private func send(_ row: AppRow, to device: Device, first: Bool) {
         guard let routes, let panel else { return }
         let picker = panel.picker
-        if first { picker.message = Message(title: "Waiting for sound from \(row.name)", text: "If macOS asks, choose Allow. Keep \(row.name) playing.") }
+        if first { picker.message = Message(title: "Waiting for sound from \(row.name)", text: "If macOS asks, choose Allow. Keep \(row.name) playing.", other: "Cancel") }
         picker.waiting = row.name
         // macOS's question takes the focus, which must not close the window
         panel.settling = first
@@ -230,13 +288,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .later:
                 picker.message = Message(
                     title: "\(row.name) is quiet now",
-                    text: "Your choice is kept. \(row.name) moves to \(device.name) when it plays. If you hear it now, allow Audio Switch in System Settings, Privacy & Security, Screen & System Audio Recording.",
-                    action: "Open System Settings", run: openSettings)
+                    text: "It moves to \(device.name) when it plays. If you hear it now, allow Audio Switch in Privacy & Security, Screen & System Audio Recording.",
+                    action: "Open Settings", run: openSettings)
             case .silent:
                 picker.message = Message(
                     title: "No sound came from \(row.name)",
-                    text: "It stays on the speaker it had. Check that it is playing. Then allow Audio Switch in System Settings, Privacy & Security, Screen & System Audio Recording, and try again.",
-                    action: "Open System Settings", run: openSettings)
+                    text: "Check that it is playing. Then allow Audio Switch in Privacy & Security, Screen & System Audio Recording, and try again.",
+                    action: "Open Settings", run: openSettings)
             }
         }
     }
@@ -260,10 +318,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.picker.stop()
         routes?.onChange = {}
         let hadFocus = panel.isKeyWindow
+        if panel.stage != nil, isOnScreen(panel) { leave(panel) }
         panel.orderOut(nil)
         // gives the focus back to the app that had it; after a click elsewhere, the focus is already on its way there
         if hadFocus { NSApp.hide(nil) }
         if answer != nil { tellAnswer() }
+    }
+
+    private func leave(_ panel: Panel) {
+        let leaving = Leaving(panel)
+        self.leaving = leaving
+        if panel.isVisible { leaving.orderFrontRegardless() }
+        panel.stage?.close()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.closing) { [weak self, weak leaving] in
+            if let self, let leaving, self.leaving === leaving { endLeaving() }
+        }
+    }
+    private func endLeaving() {
+        leaving?.orderOut(nil)
+        leaving?.contentView = nil
+        leaving = nil
     }
 
     private func choose(_ device: Device) {
@@ -275,29 +349,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showInFront()
         return false
     }
-}
-
-@MainActor func updateAlert(_ answer: UpdateAnswer) -> NSAlert {
-    let alert = NSAlert()
-    (alert.messageText, alert.informativeText) = (answer.title, answer.text)
-    (answer.isNewer ? ["Download", "Later"] : ["OK"]).forEach { alert.addButton(withTitle: $0) }
-    // seen even if macOS does not bring the app to the front
-    alert.window.level = .floating
-    // an open message must not stop a logout
-    alert.window.preventsApplicationTerminationWhenModal = false
-    if answer.isNewer {
-        // a Return meant for another app must not open the browser; Esc is Later
-        alert.buttons[0].keyEquivalent = ""
-        alert.buttons[1].keyEquivalent = "\u{1b}"
-    }
-    return alert
-}
-
-@MainActor private func tellUpdate(_ answer: UpdateAnswer) {
-    let alert = updateAlert(answer)
-    NSApp.unhideWithoutActivation()
-    NSApp.activate()
-    let pressed = alert.runModal()
-    NSApp.hide(nil)
-    if answer.isNewer, pressed == .alertFirstButtonReturn { NSWorkspace.shared.open(newestRelease) }
 }

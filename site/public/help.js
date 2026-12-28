@@ -6,21 +6,19 @@
   const toggle = help.querySelector('.pause')
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
 
-  // what is on screen, the step it belongs to, what the cursor presses; still: the step's picture without motion
+  // what is on screen, the step it belongs to; still: the step's picture without motion
   const stories = {
     mac: [
-      { act: 'desk', step: 0, press: true },
-      { act: 'blocked', step: 0, press: true, still: true },
-      { act: 'settings', step: 1, press: true, still: true },
-      { act: 'confirm', step: 2, press: true, still: true },
-      { act: 'password', step: 2, press: true },
-      { act: 'opened', step: 2 },
+      { act: 'desk', step: 0 },
+      { act: 'blocked', step: 0, still: true },
+      { act: 'settings', step: 1, still: true },
+      { act: 'confirm', step: 2 },
+      { act: 'password', step: 2, still: true },
     ],
     windows: [
-      { act: 'desk', step: 0, press: true, still: true },
-      { act: 'protected', step: 1, press: true, still: true },
-      { act: 'more', step: 2, press: true, still: true },
-      { act: 'opened', step: 2 },
+      { act: 'desk', step: 0 },
+      { act: 'protected', step: 0, still: true },
+      { act: 'more', step: 1, still: true },
     ],
   }
   let system = document.documentElement.classList.contains('on-windows') ? 'windows' : 'mac'
@@ -35,31 +33,26 @@
   }
   const show = () => {
     stop()
-    const { act, step, press } = stories[system][beat]
+    const { act, step } = stories[system][beat]
     help.querySelectorAll('.pressed').forEach((element) => element.classList.remove('pressed'))
     for (const element of scene.querySelectorAll('.act')) element.classList.toggle('shown', element.dataset.act === act && (element.dataset.for ?? system) === system)
     for (const list of help.querySelectorAll('ol')) {
       list.hidden = list.dataset.for !== system
       ;[...list.children].forEach((item, i) => (i === step ? item.firstElementChild.setAttribute('aria-current', 'step') : item.firstElementChild.removeAttribute('aria-current')))
     }
-    const target = press && scene.querySelector('.shown [data-press]')
-    cursor.toggleAttribute('hidden', !target)
+    const target = scene.querySelector('.shown [data-press]')
     const point = () => {
       const [on, box] = [target, scene].map((element) => element.getBoundingClientRect())
       cursor.style.transform = `translate(${on.left - box.left + on.width * 0.6}px, ${on.top - box.top + on.height * 0.6}px)`
     }
     if (paused) {
-      if (target) {
-        point()
-        target.classList.add('pressed')
-      }
+      point()
+      target.classList.add('pressed')
       return
     }
-    if (target) {
-      later(700, point)
-      later(1900, () => target.classList.add('pressed'))
-    }
-    later(target ? 2600 : 2800, () => {
+    later(700, point)
+    later(1900, () => target.classList.add('pressed'))
+    later(2600, () => {
       beat = (beat + 1) % stories[system].length
       show()
     })
@@ -71,7 +64,7 @@
     show()
   }
   const showPaused = () => {
-    help.classList.toggle('paused', paused)
+    toggle.classList.toggle('paused', paused)
     toggle.setAttribute('aria-label', paused ? 'Play the steps' : 'Pause the steps')
   }
 

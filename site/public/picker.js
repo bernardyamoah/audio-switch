@@ -1,66 +1,100 @@
 // The demo: Audio Switch's window as a web page. It plays by itself until a visitor uses it.
 {
   const get = (id) => document.getElementById(id)
-  const [demo, picker, search, list, none, use, hotkey, enter, pause, status, apart, note] = ['demo', 'picker', 'search', 'devices', 'none', 'use', 'hotkey', 'return', 'pause', 'status', 'apart', 'note'].map(get)
+  const [demo, stage, picker, inside, back, search, pane, glide, list, none, hotkey, enter, pause, status] = ['demo', 'stage', 'picker', 'inside', 'back', 'search', 'pane', 'glide', 'devices', 'none', 'hotkey', 'return', 'pause', 'status'].map(get)
   const system = document.documentElement.classList
   const onWindows = system.contains('on-windows') || system.contains('on-other')
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches
 
   // made up; as in the apps, only the Mac knows the battery
-  const all = onWindows
-    ? [
-        { id: 'speakers', side: 'Output', icon: 'speaker', name: 'Speakers (Realtek Audio)', volume: '64%' },
-        { id: 'headphones', side: 'Output', icon: 'headphones', name: 'Studio Headphones', volume: '35%' },
-        { id: 'microphone', side: 'Input', icon: 'microphone', name: 'Microphone Array' },
-      ]
-    : [
-        { id: 'speakers', side: 'Output', icon: 'laptop', name: 'MacBook Pro Speakers', volume: '45%' },
-        { id: 'headphones', side: 'Output', icon: 'headphones', name: 'Studio Headphones', battery: '80%', volume: '60%' },
-        { id: 'microphone', side: 'Input', icon: 'microphone', name: 'MacBook Pro Microphone' },
-      ]
+  const outputs = [
+    { id: 'speakers', side: 'Output', icon: onWindows ? 'speaker' : 'laptop', name: onWindows ? 'Desktop Speakers' : 'MacBook Speakers', short: 'Speakers', volume: '45%' },
+    { id: 'headphones', side: 'Output', icon: 'headphones', name: 'Studio Headphones', short: 'Headphones', battery: onWindows ? undefined : '80%', volume: '60%' },
+  ]
+  const microphone = { id: 'microphone', side: 'Input', icon: 'microphone', name: onWindows ? 'Desk Microphone' : 'MacBook Microphone' }
   // without a speaker of its own, an app follows the computer
-  all.push(...['Chrome', 'Racing Game', 'Spotify'].map((name) => ({ id: name.replace(' ', '-'), side: 'Apps', icon: 'app', name, output: 'default' })))
+  const apps = [['Music', 'default'], ['Game', 'headphones'], ['Browser', 'default']].map(([name, output]) => ({ id: name.toLowerCase(), side: 'Apps', name, output }))
+  const all = [...outputs, microphone, ...apps]
   const help = get('help')
   const current = { Output: 'speakers', Input: 'microphone' }
-  const outputs = all.filter(({ side }) => side === 'Output')
-  const follow = { id: 'default', side: '', icon: 'speaker', name: 'Default' }
+  const follow = { id: 'default', side: '', icon: 'volume', name: 'Default', short: 'Default' }
   let chosen = 'headphones'
   // the app a speaker is being chosen for, in the second view
   let app = null
   const rows = () => (app ? [follow, ...outputs] : all)
   const isInUse = ({ id, side }) => (app ? app.output : current[side]) === id
 
-  const icon = (name) => `<svg class="solar" aria-hidden="true" viewBox="0 0 24 24"><use href="#${name}"/></svg>`
-  const row = (item) => {
-    const { id, side, icon: picture, name, battery, volume, output } = item
+  const icon = (name, size) => `<svg class="solar" aria-hidden="true" width="${size}" height="${size}"><use href="#${name}"/></svg>`
+  const ring = (battery) => `<svg class="ring" aria-hidden="true" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18" stroke-opacity=".2"/><circle cx="20" cy="20" r="18" transform="rotate(-90 20 20)" stroke-linecap="round" pathLength="100" stroke-dasharray="${parseInt(battery)} 100"/></svg>`
+  const using = '<span class="using"><i class="ping"></i>In use</span>'
+  // outputs are large, the microphone and the apps small
+  const card = (item) => {
+    const { id, side, icon: picture, name, battery = '', volume, output } = item
     const inUse = isInUse(item)
-    const set = output && [follow, ...outputs].find((speaker) => speaker.id === output).name
-    const details = [set && `App, set to ${set}`, inUse && 'in use', battery && `battery ${battery}`, volume && `volume ${volume}`].filter(Boolean)
-    return `<div class="row" role="option" id="device-${id}" aria-label="${[name, ...details].join(', ')}">
-      <span class="tile">${icon(picture)}</span><span class="device">${name}</span>
-      ${set ? `<span class="set">${set}</span>` : ''}${inUse ? '<span>In use</span>' : ''}${battery ? `<span class="level battery">${icon('battery')}${battery}</span>` : ''}${volume ? `<span class="level">${icon('volume')}${volume}</span>` : ''}</div>`
+    const set = output && [follow, ...outputs].find((speaker) => speaker.id === output)
+    const details = [set && `App, set to ${set.name}`, inUse && 'in use', battery && `battery ${battery}`, volume && `volume ${volume}`].filter(Boolean)
+    const option = `role="option" id="device-${id}" aria-label="${[name, ...details].join(', ')}"`
+    if (side === 'Apps') return `<div class="low" ${option}><svg aria-hidden="true" width="32" height="32"><use href="#${id}"/></svg><span class="words"><span class="label">${name}</span><span class="set">${set.short}</span></span></div>`
+    if (side === 'Input') return `<div class="low" ${option}><span class="picture">${icon(picture, 22)}</span><span class="words"><span class="label">${name}</span>${inUse ? using : ''}</span></div>`
+    return `<div class="card" ${option}>
+      <span class="tops"><span class="power"><span class="picture">${battery ? ring(battery) : ''}${icon(picture, 24)}</span>${battery}</span>${inUse ? using : '<span class="enter">↩&#xFE0E;</span>'}</span>
+      <span class="words"><span class="label">${name}</span>${volume ? `<svg class="level" height="5"><rect width="${volume}" height="5" rx="2.5"/></svg>` : ''}</span></div>`
   }
-  const mark = () => {
-    const item = rows().find(({ id }) => id === chosen)
-    for (const option of list.querySelectorAll('.row')) option.setAttribute('aria-selected', option.id === `device-${chosen}`)
-    if (item) search.setAttribute('aria-activedescendant', `device-${chosen}`)
-    else search.removeAttribute('aria-activedescendant')
-    use.hidden = !item
-    if (item) use.firstElementChild.textContent = item.side === 'Apps' ? 'Choose speaker' : `Use for ${app ? app.name : item.side}`
+  // one shape slides from card to card; after typing it is there at once
+  const mark = (slides = true) => {
+    const options = [...list.querySelectorAll('[role=option]')]
+    const option = options.find(({ id }) => id === `device-${chosen}`)
+    for (const other of options) other.setAttribute('aria-selected', other === option)
+    glide.hidden = !option
+    if (!option) return search.removeAttribute('aria-activedescendant')
+    search.setAttribute('aria-activedescendant', option.id)
+    glide.classList.toggle('still', !slides)
+    glide.style.transform = `translate(${option.offsetLeft}px, ${option.offsetTop}px)`
+    glide.style.width = `${option.offsetWidth}px`
+    glide.style.height = `${option.offsetHeight}px`
+  }
+  const signs = { Output: 'speaker', Input: 'microphone', Apps: 'window-sign' }
+  const group = (side, items) => {
+    const cards = `<div class="cards" role="none" data-side="${side}">${items.map(card).join('')}</div>`
+    return side ? `<div role="group" aria-labelledby="side-${side}"><div class="side" id="side-${side}" aria-hidden="true">${icon(signs[side], 15)}${side}</div>${cards}</div>` : cards
   }
   const render = () => {
     const shown = matching(rows(), search.value)
-    const sections = app ? [[app.name, shown]] : ['Output', 'Input', 'Apps'].map((side) => [side, shown.filter((item) => item.side === side)])
-    list.innerHTML = sections.map(([title, items], n) => items.length ? `<div role="group" aria-labelledby="side-${n}"><div class="side" id="side-${n}">${title}</div>${items.map(row).join('')}</div>` : '').join('')
+    const sides = Object.keys(signs).map((side) => [side, shown.filter((item) => item.side === side)])
+    list.innerHTML = (app ? [['', shown]] : sides).map(([side, items]) => (items.length ? group(side, items) : '')).join('')
     list.hidden = !shown.length
     none.hidden = !list.hidden
+    back.hidden = !app
     search.setAttribute('aria-expanded', !list.hidden)
-    search.placeholder = app ? 'Search speakers…' : 'Search sound devices…'
+    search.placeholder = app ? app.name : 'Search'
     search.setAttribute('aria-label', app ? `Search speakers for ${app.name}` : 'Search sound devices')
     list.setAttribute('aria-label', app ? `Speakers for ${app.name}` : 'Sound devices')
-    note.hidden = !app
-    if (list.hidden) status.textContent = none.textContent = `No device${app ? '' : ' or app'} matches “${search.value}”`
-    mark()
+    if (list.hidden) status.textContent = none.textContent = `Nothing called “${search.value}”`
+    mark(false)
+  }
+  // one view comes for another: a copy of the old one fades from however far it had come
+  const swap = () => {
+    const { opacity, filter, transform } = getComputedStyle(pane)
+    const old = pane.cloneNode(true)
+    for (const element of [old, ...old.querySelectorAll('[id]')]) element.removeAttribute('id')
+    old.classList.add('leaving')
+    old.setAttribute('aria-hidden', true)
+    pane.after(old)
+    const away = reduced ? { opacity: 0 } : { opacity: 0, filter: 'blur(6px)', transform: 'scale(0.97)' }
+    const timing = { duration: reduced ? 150 : 300, easing: 'ease-out' }
+    old.animate([{ opacity, filter, transform }, away], timing).onfinish = () => old.remove()
+    pane.animate([away, {}], timing)
+  }
+  // the cards row by row as they stand now, which depends on the search and on the page's width
+  const laidOut = () => {
+    const lines = []
+    let top
+    for (const { id, offsetTop } of list.querySelectorAll('[role=option]')) {
+      if (offsetTop !== top) lines.push([])
+      top = offsetTop
+      lines.at(-1).push({ id: id.slice('device-'.length) })
+    }
+    return lines
   }
 
   let open = true
@@ -68,8 +102,11 @@
   let ghost = true
   let paused = reduced
   let visible = false
-  let appNext = true
+  let appNext = false
   let timer, before, tried
+  // the second half of a double click was for the view before
+  let turned = 0
+  const tooSoon = () => performance.now() - turned < 400
 
   const press = (button) => {
     button.classList.add('down')
@@ -94,19 +131,21 @@
   }
   // the speakers for an app, or with none the first view again
   const view = (next) => {
+    turned = performance.now()
     const from = app
+    swap()
     app = next
     search.value = ''
     chosen = app ? rows().find((item) => !isInUse(item)).id : from.id
-    if (!ghost) status.textContent = app ? `Speaker for ${app.name}.${onWindows ? ` ${note.textContent}` : ''}` : ''
+    if (!ghost) status.textContent = app ? `Speaker for ${app.name}` : ''
     render()
     if (!ghost && !system.contains('on-phone')) search.focus({ preventScroll: true })
   }
   const hide = () => {
     open = false
     if (picker.contains(document.activeElement)) {
-      const back = before && before !== document.body ? before : hotkey
-      back.focus({ preventScroll: true })
+      const last = before && before !== document.body ? before : hotkey
+      last.focus({ preventScroll: true })
     }
     before = null
     update()
@@ -115,18 +154,21 @@
     const item = rows().find(({ id }) => id === chosen)
     if (!item) return
     if (item.side === 'Apps') return view(item)
-    const changed = !isInUse(item)
-    if (app) app.output = item.id
-    else current[item.side] = item.id
     // the demo takes turns: an app, then the whole computer
     appNext = !app
-    demo.dataset.now = current.Output
-    apart.innerHTML = all.filter(({ output }) => output && output !== 'default' && output !== current.Output)
-      .map(({ name, output }) => `<span>${icon(outputs.find(({ id }) => id === output).icon)}${name}</span>`).join('')
-    // light.js answers with a ripple
-    if (changed) demo.dataset.switches = +(demo.dataset.switches || 0) + 1
-    hide()
-    if (!ghost) status.textContent = `${app ? app.name : item.side}: ${item.name}, in use.`
+    const what = app ? app.name : item.side
+    if (app) {
+      // the window stays, to show the app's new speaker
+      app.output = item.id
+      view(null)
+      chosen = nextAfter(outputs, current.Output).id
+      mark()
+    } else {
+      current[item.side] = item.id
+      document.documentElement.dataset.now = current.Output
+      hide()
+    }
+    if (!ghost) status.textContent = `${what}: ${item.name}, in use.`
   }
 
   // the next step depends only on what is on screen, so the story can go on from anywhere
@@ -143,7 +185,7 @@
       show()
       return schedule()
     }
-    const goal = app ? (app.output === 'default' ? 'headphones' : 'default') : appNext ? 'Racing-Game' : chosen
+    const goal = app ? (app.output === 'default' ? 'headphones' : 'default') : appNext ? 'game' : chosen
     if (chosen !== goal) {
       chosen = nextAfter(rows(), chosen).id
       mark()
@@ -151,8 +193,8 @@
     }
     press(enter)
     choose()
-    // still open: the second view, with little to read
-    schedule(open ? 1000 : 1300)
+    // closed: time to look at the room
+    schedule(open ? 1000 : 2200)
   }
 
   // a visitor takes over; what is already open stays open
@@ -202,14 +244,14 @@
     show()
     timer = setTimeout(finish, reduced ? 0 : 700)
   })
-  use.addEventListener('click', chooseNow)
+  back.addEventListener('click', () => tooSoon() || view(null))
 
   const pick = ({ target }) => {
-    const option = target.closest('.row')
+    const option = target.closest('[role=option]')
     if (option) chosen = option.id.slice('device-'.length)
     return option
   }
-  list.addEventListener('click', (event) => pick(event) && chooseNow())
+  list.addEventListener('click', (event) => !tooSoon() && pick(event) && chooseNow())
   list.addEventListener('pointermove', (event) => {
     // only a moved pointer picks a row, as in the app
     if (!ghost && event.pointerType !== 'touch' && (event.movementX || event.movementY) && pick(event)) mark()
@@ -226,10 +268,8 @@
     if (composing(event)) return
     if (event.key === 'Enter') {
       if (!event.repeat) chooseNow()
-    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && !(event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) {
-      const shown = matching(rows(), search.value)
-      if (event.key === 'ArrowUp') shown.reverse()
-      if (shown.length) chosen = nextAfter(shown, chosen).id
+    } else if (/^Arrow/.test(event.key) && !(event.shiftKey || event.ctrlKey || event.altKey || event.metaKey)) {
+      if (chosen) chosen = moveIn(laidOut(), chosen, event.key).id
       mark()
     } else return
     event.preventDefault()
@@ -265,27 +305,28 @@
   addEventListener('blur', lift)
 
   // a swipe is never a click, so scrolling past does not stop the demo
-  demo.addEventListener('click', (event) => {
-    if (!ghost || event.target.closest('.keys, .pause')) return
+  stage.addEventListener('click', (event) => {
+    if (!ghost) return
     event.stopPropagation()
     take(how(event))
     // the window was inert when it was clicked, so look again
     const target = document.elementFromPoint(event.clientX, event.clientY)
     if (open && !picker.contains(target)) hide()
-    else if (open && (pick({ target }) || use.contains(target))) choose()
+    else if (open && back.contains(target)) view(null)
+    else if (open && pick({ target })) choose()
     else if (open && (target === search || !system.contains('on-phone'))) search.focus({ preventScroll: true })
     schedule()
   }, true)
   // a finger closes the window when it lifts; a swipe ends in pointercancel instead
   for (const type of ['pointerdown', 'pointerup']) {
     document.addEventListener(type, ({ pointerType, target }) => {
-      if ((pointerType === 'touch') !== (type === 'pointerup') || ghost || !open || target.closest('#picker, .keys, .pause')) return
+      if ((pointerType === 'touch') !== (type === 'pointerup') || ghost || !open || tooSoon() || target.closest('#picker, .keys')) return
       hide()
       schedule()
     })
   }
   picker.addEventListener('focusout', ({ relatedTarget }) => {
-    if (ghost || !open || !relatedTarget || relatedTarget.closest('#picker, .keys, .pause')) return
+    if (ghost || !open || !relatedTarget || relatedTarget.closest('#picker, .keys')) return
     // the focus has already moved on
     before = null
     hide()
@@ -299,7 +340,9 @@
   }
 
   const showPaused = () => {
-    demo.classList.toggle('paused', paused)
+    // the rings further down stop too
+    system.toggle('paused', paused)
+    pause.classList.toggle('paused', paused)
     pause.setAttribute('aria-label', paused ? 'Play the demo' : 'Pause the demo')
   }
   pause.addEventListener('click', () => {
@@ -310,10 +353,11 @@
     schedule()
   })
 
-  picker.classList.toggle('windows-look', onWindows)
-  note.textContent = onWindows ? 'If the sound stays put, restart the app.' : 'Esc goes back'
-  // a phone has no Esc
-  if (!onWindows) note.addEventListener('click', () => view(null))
+  // the window is as high as what is in it, and springs there when that changes
+  new ResizeObserver(() => {
+    picker.style.setProperty('--tall', `${inside.offsetHeight}px`)
+    mark(false)
+  }).observe(inside)
   render()
   update()
   showPaused()
@@ -326,5 +370,30 @@
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting
     schedule()
-  }, { threshold: 0.4 }).observe(demo)
+  }, { threshold: 0.3 }).observe(stage)
+
+  // the two rooms, which know nothing of the window above
+  for (const button of document.querySelectorAll('.move')) {
+    const place = () => {
+      const { room } = button.closest('.room').dataset
+      button.setAttribute('aria-label', `Move ${button.textContent} to ${outputs.find(({ id }) => id !== room).name}`)
+      return outputs.find(({ id }) => id === room).name
+    }
+    place()
+    button.disabled = false
+    button.addEventListener('click', () => {
+      const from = button.closest('.room')
+      const to = document.querySelector(`.rooms .room:not([data-room=${from.dataset.room}])`)
+      to.querySelector('.apps').append(button)
+      for (const room of [from, to]) room.querySelector('.device').classList.toggle('off', !room.querySelector('.move'))
+      status.textContent = `${button.textContent}: ${place()}`
+      // a button that moves in the page loses the focus
+      button.focus({ preventScroll: true })
+    })
+  }
+  const mics = document.querySelectorAll('#mics button')
+  for (const mic of mics) {
+    mic.disabled = false
+    mic.addEventListener('click', () => mics.forEach((other) => other.setAttribute('aria-pressed', other === mic)))
+  }
 }

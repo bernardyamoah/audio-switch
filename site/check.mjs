@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 
 const code = readFileSync(new URL('public/main.js', import.meta.url), 'utf8')
-const { systemOf, isShortcut, matching, nextAfter } = runInNewContext(`${code};({ systemOf, isShortcut, matching, nextAfter })`, {
+const { systemOf, isShortcut, matching, nextAfter, moveIn } = runInNewContext(`${code};({ systemOf, isShortcut, matching, nextAfter, moveIn })`, {
   navigator: {},
   document: { documentElement: { classList: { add() {} } } },
 })
@@ -29,4 +29,12 @@ assert.equal(ids(' phones  stu'), 'bc')
 assert.equal(ids('studio input'), 'c')
 assert.equal(ids('x'), '')
 assert.equal(nextAfter(devices, 'a').id + nextAfter(devices, 'c').id, 'ba')
+
+// as in the demo: two outputs, a microphone, three apps
+const rows = [[{ id: 'a' }, { id: 'b' }], [{ id: 'c' }], [{ id: 'd' }, { id: 'e' }, { id: 'f' }]]
+const moves = (id) => ['Right', 'Left', 'Down', 'Up'].map((way) => moveIn(rows, id, `Arrow${way}`).id).join('')
+assert.equal(moves('a'), 'bfcd')
+assert.equal(moves('b'), 'cace')
+assert.equal(moves('c'), 'dbda')
+assert.equal(moves('f'), 'aebc')
 console.log('ok')

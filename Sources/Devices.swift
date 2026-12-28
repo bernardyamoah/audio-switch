@@ -1,6 +1,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import IOKit.audio
 
 enum Side: String, CaseIterable {
     case output, input
@@ -19,6 +20,8 @@ struct Device: Identifiable, Equatable {
     /// In percent, for an output that has one.
     var volume: Int? = nil
     var isMuted = false
+    /// Worn on the head, however it is connected. All other outputs count as speakers.
+    var isHeadphones = false
     /// The Bluetooth address, which finds its battery.
     var bluetooth: String? = nil
     /// Stays the same when it is unplugged and comes back.
@@ -59,6 +62,16 @@ func kind(_ device: AudioDeviceID) -> Device.Kind {
     case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate: .virtual
     default: .other
     }
+}
+
+/// From what macOS says about an output: the source in use, and what is at the end of each stream.
+func isHeadphones(_ kind: Device.Kind, source: UInt32, ends: [UInt32]) -> Bool {
+    // older Macs have one built-in output, whose source changes when headphones are plugged in
+    if source == kIOAudioOutputPortSubTypeHeadphones { return true }
+    if source == kIOAudioOutputPortSubTypeInternalSpeaker || source == kIOAudioOutputPortSubTypeExternalSpeaker { return false }
+    // an end has either macOS's own name or the number from the USB standard
+    if ends.contains(where: { $0 == kAudioStreamTerminalTypeHeadphones || $0 == OUTPUT_HEADPHONES || $0 == BIDIRECTIONAL_HEADSET }) { return true }
+    return kind == .bluetooth && !ends.contains { $0 == kAudioStreamTerminalTypeSpeaker || $0 == OUTPUT_SPEAKER }
 }
 
 extension Device {
@@ -107,6 +120,10 @@ func devices(_ side: Side) -> [Device] {
         device.uid = text(audio, kAudioDevicePropertyDeviceUID) ?? ""
         device.isCombined = number(audio, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeAggregate
         device.readVolume()
+        // one made of several devices is not one of them
+        if side == .output, !device.isCombined {
+            device.isHeadphones = isHeadphones(kind, source: number(audio, kAudioDevicePropertyDataSource, side.scope), ends: list(audio, kAudioDevicePropertyStreams, side.scope).map { number($0, kAudioStreamPropertyTerminalType) })
+        }
         // its identifier is "AA-BB-CC-DD-EE-FF:output"
         if kind == .bluetooth { device.bluetooth = device.uid.prefix(17).replacing("-", with: ":").uppercased() }
         return device
@@ -128,32 +145,72 @@ func use(_ device: Device) -> Bool {
     return AudioObjectSetPropertyData(system, &at, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &audio) == noErr
 }
 
-/// Finds battery percentages by Bluetooth address, for connected devices that report one. Takes about a third of a second.
-/// Ending the returned program early gives none.
-func batteries(from tool: String = "/usr/sbin/system_profiler", _ arguments: [String] = ["SPBluetoothDataType", "-json", "-timeout", "5"], then done: @escaping @MainActor ([String: Int]) -> Void) -> Process? {
+/// Runs a tool and hands over what `read` makes of its output. Ending the returned program early hands over what there is.
+func run<Found: Sendable>(_ tool: [String], _ read: @escaping @Sendable (Data) -> Found, then done: @escaping @MainActor (Found) -> Void) -> Process? {
     let program = Process(), out = Pipe()
-    program.executableURL = URL(filePath: tool)
-    program.arguments = arguments
+    program.executableURL = URL(filePath: tool[0])
+    program.arguments = Array(tool.dropFirst())
     program.standardOutput = out
     guard (try? program.run()) != nil else { return nil }
     let report = out.fileHandleForReading
     DispatchQueue.global().async {
-        let found = batteries(in: report.readDataToEndOfFile())
+        let found = read(report.readDataToEndOfFile())
         DispatchQueue.main.async { done(found) }
     }
     return program
 }
 
-func batteries(in report: Data) -> [String: Int] {
+/// The connected Bluetooth devices in system_profiler's report.
+private func connected(in report: Data) -> [(name: String, device: [String: Any])] {
     let root = try? JSONSerialization.jsonObject(with: report) as? [String: Any]
+    return (root?["SPBluetoothDataType"] as? [[String: Any]] ?? []).flatMap { ($0["device_connected"] as? [[String: [String: Any]]] ?? []).flatMap { $0.map { ($0.key, $0.value) } } }
+}
+
+/// Battery percentages by Bluetooth address, for the devices that report one.
+func batteries(in report: Data) -> [String: Int] {
     var found: [String: Int] = [:]
-    for part in root?["SPBluetoothDataType"] as? [[String: Any]] ?? [] {
-        for device in (part["device_connected"] as? [[String: [String: Any]]] ?? []).flatMap(\.values) {
-            func level(_ name: String) -> Int? { (device["device_batteryLevel" + name] as? String).flatMap { Int($0.filter(\.isNumber)) } }
-            // of two earbuds, the one that runs out first
-            guard let address = device["device_address"] as? String, let level = level("Main") ?? [level("Left"), level("Right")].compactMap(\.self).min() else { continue }
-            found[address.uppercased()] = level
-        }
+    for (_, device) in connected(in: report) {
+        func level(_ name: String) -> Int? { (device["device_batteryLevel" + name] as? String).flatMap { Int($0.filter(\.isNumber)) }.flatMap { 0...100 ~= $0 ? $0 : nil } }
+        // of two earbuds, the one that runs out first
+        guard let address = device["device_address"] as? String, let level = level("Main") ?? [level("Left"), level("Right")].compactMap(\.self).min() else { continue }
+        found[address.uppercased()] = level
     }
     return found
+}
+
+/// The addresses, by name, of the devices that report no battery. Without those that share their name with another one.
+func unmeasured(in report: Data) -> [String: String] {
+    let known = batteries(in: report)
+    return Dictionary(grouping: connected(in: report), by: \.name).compactMapValues { same in
+        guard same.count == 1, let address = (same[0].device["device_address"] as? String)?.uppercased(), known[address] == nil else { return nil }
+        return address
+    }
+}
+
+func bluetooth(in report: Data) -> (levels: [String: Int], speakers: Set<String>, unmeasured: [String: String]) {
+    (batteries(in: report), speakers(in: report), unmeasured(in: report))
+}
+
+/// Battery percentages by name, from pmset's list of accessories. It knows some that the Bluetooth report leaves out, but no addresses.
+/// As XML, because the text form does not tell an earbud from its case. It is one property list after the other.
+func accessories(in list: Data) -> [String: Int] {
+    let end = "</plist>"
+    let sources = String(decoding: list, as: UTF8.self).components(separatedBy: end).compactMap { try? PropertyListSerialization.propertyList(from: Data(($0 + end).utf8), format: nil) as? [String: Any] }
+    let worn = sources.filter { ($0["Transport Type"] as? String)?.hasPrefix("Bluetooth") == true && $0["Is Present"] as? Bool != false && $0["Part Identifier"] as? String != "Case" }
+    return Dictionary(grouping: worn) { $0["Name"] as? String ?? "" }.compactMapValues { parts in
+        // the same part twice is two devices of one name
+        guard Set(parts.map { $0["Part Identifier"] as? String ?? "" }).count == parts.count else { return nil }
+        return parts.compactMap { part in
+            guard let now = part["Current Capacity"] as? Double, let full = part["Max Capacity"] as? Double, full > 0, 0...full ~= now else { return nil }
+            return Int((now / full * 100).rounded())
+        }.min()
+    }
+}
+
+/// The addresses of those that call themselves a speaker, such as "Speaker", "HiFiStereo" or "PortableAudio".
+func speakers(in report: Data) -> Set<String> {
+    Set(connected(in: report).compactMap { _, device in
+        guard let address = device["device_address"] as? String, let type = (device["device_minorType"] as? String)?.lowercased(), ["speaker", "hifi", "portable", "car"].contains(where: { type.contains($0) }) else { return nil }
+        return address.uppercased()
+    })
 }

@@ -30,7 +30,7 @@ struct UpdateAnswer: Equatable {
         guard let newest, let own else { return }
         func name(_ version: [Int]) -> String { version.map(String.init).joined(separator: ".") }
         isNewer = isLater(newest, than: own)
-        title = isNewer ? "Audio Switch \(name(newest)) is available" : "Audio Switch is up to date"
+        title = isNewer ? "Audio Switch \(name(newest)) is ready" : "Audio Switch is up to date"
         text = "You have \(name(own))."
     }
 }
