@@ -1,9 +1,11 @@
 #!/bin/zsh
 # Checks and builds "Audio Switch.app".   build.sh [--zip] [folder to put it in]   default: ~/Applications
-# --zip also puts Audio-Switch-Mac.zip there, for a release.
+# --zip also puts Audio-Switch-Mac.dmg and Audio-Switch-Mac.zip there, for a release. It needs uv, for uvx.
+# Links from before 1.4 ask for the zip, so a release has both.
 set -e
 ZIP=
 if [[ "$1" == --zip ]]; then ZIP=1; shift; fi
+if [[ -n "$ZIP" ]] && ! command -v uvx >/dev/null; then echo "A release needs uvx, from uv: https://docs.astral.sh/uv/"; exit 1; fi
 OUT="${1:-$HOME/Applications}"
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd -P)"
@@ -51,5 +53,8 @@ codesign --force --sign "$SIGN" "$APP"
 
 rm -rf "$OUT/Audio Switch.app"
 mv "$APP" "$OUT/"
-if [[ -n "$ZIP" ]]; then ditto -c -k --keepParent "$OUT/Audio Switch.app" "$OUT/Audio-Switch-Mac.zip"; fi
+if [[ -n "$ZIP" ]]; then
+  ditto -c -k --keepParent "$OUT/Audio Switch.app" "$OUT/Audio-Switch-Mac.zip"
+  uvx dmgbuild==2.0.0 -s design/install.py -D app="$OUT/Audio Switch.app" "Audio Switch" "$OUT/Audio-Switch-Mac.dmg"
+fi
 echo "Built: $OUT/Audio Switch.app"
