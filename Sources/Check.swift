@@ -1088,8 +1088,21 @@ import ServiceManagement
     use(.resetKeys)
     precondition(page.shortcut == nil && page.keysText.seen == "Another app uses ⌃⌥O" && stored == "")
     taken = []
+    // long after recording, which also stops a second press
+    pause()
     use(.resetKeys)
     precondition(page.shortcut == .standard && held == ["⌃⌥O"] && stored == nil && !page.canResetKeys && page.focus == .keys)
+    // the second of two quick presses was for Reset, and with the mouse the wider button of the keys is there now
+    press(kVK_Space)
+    precondition(!page.isRecording, "a double press on Reset records")
+    pause()
+    use(.keys)
+    press(kVK_Delete)
+    press(kVK_Tab)
+    pause()
+    page.press(.resetKeys)
+    page.press(.keys)
+    precondition(page.shortcut == .standard && !page.isRecording, "a double click on Reset records")
     // Back and closing end it
     pause()
     use(.keys)
@@ -1174,6 +1187,7 @@ import ServiceManagement
     picker.openSettings()
     precondition(page.apps!.map(\.name) == ["Atlas", "Bell", "Chess"] && page.apps!.map(\.speaker) == ["Desk", "Kitchen, not connected", "Not connected"])
     use(.app("a"))
+    press(kVK_Space) // too soon for the next one
     precondition(fake.saved.keys.sorted() == ["b", "c"] && page.apps!.map(\.speaker) == [nil, "Kitchen, not connected", "Not connected"] && page.focus == .app("b") && app.panel != nil)
     // not even a click that was already on its way
     page.press(.app("a"))
@@ -1181,7 +1195,9 @@ import ServiceManagement
     picker.openSettings()
     precondition(page.apps!.map(\.name) == ["Bell", "Chess"])
     page.press(.app("b"))
-    page.press(.app("c"))
+    use(.app("c"))
+    press(kVK_Return)
+    precondition(picker.settings != nil && page.focus == .back, "a double press on the last Reset goes back")
     precondition(fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
     app.hide()
     app.build(all)
@@ -1228,6 +1244,22 @@ import ServiceManagement
         }
         app.hide()
     }
+
+    // a quick second Return on Back chooses nothing; with a picker of its own, so that no real speaker is switched
+    var chosen: [String] = []
+    let leaving = Picker(all) { chosen.append($0.name) }
+    leaving.makeSettings = { Settings(.standard, design: design, own: nil, apps: nil) }
+    let way = isList ? ClassicPanel(leaving) {} : Panel(leaving) {}
+    leaving.openSettings()
+    way.sendEvent(event(kVK_Tab, .shift))
+    precondition(leaving.settings?.focus == .back)
+    pause()
+    for _ in 0..<2 { way.sendEvent(event(kVK_Return)) }
+    precondition(leaving.settings == nil && chosen.isEmpty && leaving.current?.name == "Phones", "a double press on Back switches")
+    pause()
+    way.sendEvent(event(kVK_Return))
+    precondition(chosen == ["Phones"])
+    leaving.stop()
 
     // letters still being composed do not come back after Settings
     app.build(all)

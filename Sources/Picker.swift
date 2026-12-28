@@ -861,6 +861,9 @@ class Panel: Hanging, NSWindowDelegate {
     /// While it waits for an app's sound the window is lower then, so that it does not cover macOS's question.
     var settling = false { didSet { level = settling && picker.waiting != nil ? .floating : resting } }
 
+    /// When a key last left Settings. A quick second Return must not choose what is highlighted.
+    private var left = Date.distantPast
+
     init(_ picker: Picker, _ frame: NSRect, _ view: some View, at resting: NSWindow.Level = Hanging.above, stage: Stage? = nil, spot: Spot? = nil, done: @escaping () -> Void) {
         (self.picker, self.stage, self.spot, self.resting, self.done) = (picker, stage, spot, resting, done)
         super.init(frame)
@@ -925,7 +928,9 @@ class Panel: Hanging, NSWindowDelegate {
         case 48: settings.move(event.modifierFlags.contains(.shift) ? -1 : 1)
         case 125: settings.move(1)
         case 126: settings.move(-1)
-        case 36, 49, 76: if !event.isARepeat { settings.press() }
+        case 36, 49, 76:
+            if !event.isARepeat { settings.press() }
+            if picker.settings == nil { left = .now }
         case 53: if !event.isARepeat { _ = picker.back() }
         default: break
         }
@@ -950,7 +955,7 @@ class Panel: Hanging, NSWindowDelegate {
         // with one of these it is for the text or for VoiceOver
         case 123...124 where !picker.isList && event.modifierFlags.isDisjoint(with: [.shift, .option, .command, .control]): picker.move(event.keyCode == 124 ? 1 : -1)
         case 48: picker.move(event.modifierFlags.contains(.shift) ? -1 : 1)
-        case 36, 76: if !event.isARepeat { picker.confirm() }
+        case 36, 76: if !event.isARepeat, Date.now.timeIntervalSince(left) > NSEvent.doubleClickInterval { picker.confirm() }
         // a key still held down was for the search it has just emptied
         case 51 where picker.message != nil || picker.search.isEmpty: if !event.isARepeat { _ = picker.back() }
         case 53 where picker.message == nil && !picker.search.isEmpty: picker.search = ""

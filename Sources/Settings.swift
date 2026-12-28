@@ -200,8 +200,12 @@ final class Settings {
             say("\(apps?[place].name ?? ""), Default")
         case .back: return leave()
         }
-        // its button has gone, so Tab goes on from there
-        if focus == control, !controls.contains(control), let place { focus = controls[min(place, controls.count - 1)] }
+        guard !controls.contains(control), let place else { return }
+        // its button has gone, so Tab goes on from there; the wider one of the keys is also where Reset was
+        let next = controls[min(place, controls.count - 1)]
+        if focus == control { focus = next } else if control != .resetKeys { return }
+        // a second quick press was not for that one
+        changed[next] = .now
     }
 
     func stopRecording() { if isRecording { (isRecording, problem) = (false, nil) } }
