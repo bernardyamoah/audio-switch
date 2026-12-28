@@ -17,7 +17,11 @@ let restartedListener: AudioObjectPropertyListenerProc = { _, _, _, _ in
 /// Remembers which app has which speaker, and keeps macOS in line with it. Each change macOS reports leads to one look at
 /// everything and to `apply`, which starts and stops what differs. With no choice there is no listener, timer or route.
 @MainActor final class Routes {
-    struct Choice: Codable, Equatable { var speaker: String, name: String }
+    struct Choice: Codable, Equatable {
+        var speaker: String, name: String
+        /// To show while it is away. Missing in choices saved by older versions.
+        var speakerName: String?
+    }
     struct Scene { var apps: [String: SoundApp] = [:], speakers: [String: Speaker] = [:] }
     struct Watch: Hashable { let object: AudioObjectID, selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope }
     /// `later`: the choice is kept, but the app has made no sound yet. `silent`: it is undone.
@@ -85,11 +89,19 @@ let restartedListener: AudioObjectPropertyListenerProc = { _, _, _, _ in
         choicesChanged()
     }
 
+    /// Keeps the names of the speakers that are here, for when they are away. What plays goes on.
+    func remember(_ names: [String: String]) {
+        let named = choices.mapValues { Choice(speaker: $0.speaker, name: $0.name, speakerName: names[$0.speaker] ?? $0.speakerName) }
+        guard named != choices else { return }
+        choices = named
+        world.save(choices)
+    }
+
     /// `done` tells when the app is heard on its speaker, or that it is not. An app that is quiet now is only remembered.
-    func choose(_ app: SoundApp, name: String, _ speaker: String, done: @escaping (Outcome) -> Void) {
+    func choose(_ app: SoundApp, name: String, _ speaker: String, speakerName: String? = nil, done: @escaping (Outcome) -> Void) {
         cancel()
         let before = choices[app.key]
-        set(app.key, Choice(speaker: speaker, name: name))
+        set(app.key, Choice(speaker: speaker, name: name, speakerName: speakerName))
         guard !app.playing.isEmpty else { choicesChanged(); return done(.done) }
         let isFirst = !isAllowed
         waiting = Waiting(key: app.key, before: before, since: world.now(), isFirst: isFirst, done: done)

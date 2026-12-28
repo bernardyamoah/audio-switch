@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreAudio
+import ServiceManagement
 
 // The self-check for apps on their own speaker. It uses made-up apps and outputs: no tap, sound or permission.
 
@@ -661,10 +663,13 @@ import CoreAudio
     alone.stop()
 }
 
-/// An app that never reads or writes the user's own choice.
+/// An app that never reads or writes the user's own choices, and takes no keys.
 @MainActor func appToCheck(_ design: Design) -> AppDelegate {
     let app = AppDelegate()
     (app.readDesign, app.writeDesign) = ({ design.rawValue }, { _ in })
+    (app.readShortcut, app.writeShortcut, app.register) = ({ nil }, { _ in }, { _ in {} })
+    (app.readLogin, app.switchLogin, app.openLogin) = ({ .notRegistered }, { _ in }, {})
+    app.isDown = { _ in false }
     return app
 }
 
@@ -692,7 +697,7 @@ import CoreAudio
     // batteries and apps in the same turn: the list shows both, whichever came first
     func seen(_ changes: [(Panel) -> Void]) -> Data? {
         let picker = Picker([Device(side: .output, audio: 1, name: "A", kind: .virtual, isCurrent: true, bluetooth: "A")]) { _ in }
-        let panel = ClassicPanel(picker, hotkey: true, on: NSRect(x: 0, y: 0, width: 1440, height: 900)) {}, view = panel.contentView!
+        let panel = ClassicPanel(picker, on: NSRect(x: 0, y: 0, width: 1440, height: 900)) {}, view = panel.contentView!
         changes.forEach { $0(panel) }
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
         guard let picture = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
@@ -881,6 +886,377 @@ import CoreAudio
     precondition(fake.live.count == 1 && panel.settling)
     app.hide()
     precondition(fake.live.isEmpty && fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
+}
+
+/// How keys are read, shown, said and saved.
+@MainActor func checkShortcut() {
+    let standard = Shortcut.standard
+    precondition(standard.title == "⌃⌥O" && standard.spoken == "Control Option O" && standard.menuKey == "o" && standard.carbonFlags == controlKey | optionKey)
+    func event(_ code: Int, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!
+    }
+    let all: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
+    for (code, title, spoken) in [(kVK_F12, "F12", "F12"), (kVK_F20, "F20", "F20"), (kVK_Space, "Space", "Space"), (kVK_LeftArrow, "←", "Left Arrow"), (kVK_RightArrow, "→", "Right Arrow"),
+                                  (kVK_UpArrow, "↑", "Up Arrow"), (kVK_DownArrow, "↓", "Down Arrow"), (kVK_Return, "↩", "Return"), (kVK_Tab, "⇥", "Tab")] {
+        // macOS adds these to arrows and F-keys
+        let keys = Shortcut(event(code, all.union([.function, .numericPad, .capsLock])))!
+        precondition(keys.title == "⌃⌥⇧⌘" + title && keys.spoken == "Control Option Shift Command " + spoken && keys.flags == all && !keys.menuKey.isEmpty, title)
+        precondition(Shortcut.read(keys.text) == keys && Shortcut.read(keys.text)?.title == keys.title)
+    }
+    // whatever the keyboard layout is, a key that types a letter or a sign is named after it
+    for code in [kVK_ANSI_S, kVK_ANSI_7, kVK_ANSI_Comma, kVK_ANSI_Slash, kVK_ANSI_LeftBracket, kVK_ANSI_Semicolon] {
+        let typed = event(code, [.control, .shift]).characters(byApplyingModifiers: [])!
+        if typed.count == 1, typed != "ß" { precondition(Shortcut(event(code, [.control, .shift]))?.title == "⌃⇧" + typed.uppercased()) }
+    }
+    func spoken(_ key: String) -> String { Shortcut(kVK_ANSI_Comma, .command, key)!.spoken }
+    precondition(["S", "7", ",", ".", "/", "[", "Ö", "-"].map(spoken) == ["S", "7", "Comma", "Full Stop", "Slash", "Left Square Bracket", "Ö", "Minus"].map { "Command " + $0 })
+    // a plain key, or one with only Shift, would be taken from every app
+    precondition(Shortcut(event(kVK_ANSI_S, [])) == nil && Shortcut(event(kVK_F5, [.shift, .function])) == nil)
+    precondition(Shortcut.read(nil) == standard && Shortcut.read("") == nil)
+    for bad in ["x", "31", "31 0 O", "999 786432 O", "31 -1 O", "31 786432 "] { precondition(Shortcut.read(bad)?.title == standard.title, bad) }
+}
+
+/// The Settings page, driven by keys, and what it does outside.
+@MainActor func checkSettings(_ design: Design) {
+    let isList = design == .classic, app = appToCheck(design), fake = FakeWorld()
+    func output(_ audio: UInt32, _ name: String) -> Device { Device(side: .output, audio: audio, name: name, kind: .other, isCurrent: audio == 1, uid: "\(audio)") }
+    let all = [output(1, "Desk"), output(2, "Phones")]
+    var stored: String?, look = design.rawValue, taken: Set<String> = [], held: [String] = [], tries = 0
+    (app.readShortcut, app.writeShortcut) = ({ stored }, { stored = $0 })
+    (app.readDesign, app.writeDesign) = ({ look }, { look = $0 })
+    app.register = { keys in
+        tries += 1
+        // like macOS, which does not give the same keys out twice
+        guard !taken.contains(keys.title), !held.contains(keys.title) else { return nil }
+        held.append(keys.title)
+        return { held.removeAll { $0 == keys.title } }
+    }
+    var login = SMAppService.Status.notRegistered, refuses = false, opened = 0
+    app.readLogin = { login }
+    app.switchLogin = { on in
+        if refuses { throw CocoaError(.featureUnsupported) }
+        login = on ? .enabled : .notRegistered
+    }
+    app.openLogin = { opened += 1 }
+    var questions: [([Int]?) -> Void] = [], pages: [URL] = []
+    app.findNewest = { questions.append($0) }
+    app.browse = { pages.append($0) }
+    app.own = "1.3"
+    app.present = { _ in }
+    fake.plug(1)
+    fake.saved = ["a": .init(speaker: "1", name: "Atlas"), "b": .init(speaker: "9", name: "Bell", speakerName: "Kitchen"), "c": .init(speaker: "8", name: "Chess")]
+    app.routes = Routes(fake.world)
+    app.findApps = { $0([:]) }
+
+    var picker: Picker { app.panel!.picker }
+    var page: Settings { picker.settings! }
+    func event(_ code: Int, _ flags: NSEvent.ModifierFlags = [], held: Bool = false, _ text: String = "") -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: held, keyCode: UInt16(code))!
+    }
+    func press(_ codes: Int..., flags: NSEvent.ModifierFlags = [], held: Bool = false) { for code in codes { app.panel!.sendEvent(event(code, flags, held: held)) } }
+    func turn(_ seconds: Double = 0.05) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
+    func pause() { turn(NSEvent.doubleClickInterval + 0.05) }
+    /// Tab until it is there, then Space.
+    func use(_ control: Settings.Control) {
+        for _ in page.controls where page.focus != control { press(kVK_Tab) }
+        precondition(page.focus == control, "\(control)")
+        press(kVK_Space)
+    }
+    func height() -> Double {
+        app.panel!.contentView!.layoutSubtreeIfNeeded()
+        return app.panel!.stage?.height ?? app.panel!.frame.height
+    }
+
+    // in and out: the height comes back, and the keys go to the search field and the cards as before
+    app.takeKeys()
+    app.build(all)
+    app.panel!.stage?.open()
+    turn(0.5)
+    let field = app.panel!.field, full = height(), top = app.panel!.frame.maxY
+    precondition(app.panel!.makeFirstResponder(field) && picker.shortcut == .standard && held == ["⌃⌥O"])
+    picker.search = "des"
+    app.panel!.sendEvent(event(kVK_ANSI_Comma, .command, ","))
+    turn(0.5)
+    precondition(picker.settings != nil && picker.search.isEmpty && picker.place == "Settings" && picker.action == nil)
+    precondition(app.panel!.field === field && height() != full && app.panel!.frame.maxY == top)
+    // apps found late do not change the page
+    let tall = height()
+    app.panel!.show(picker.apps)
+    precondition(height() == tall)
+    // nothing is typed, chosen or pasted meanwhile
+    app.panel!.sendEvent(event(kVK_ANSI_X, [], "x"))
+    precondition(app.panel!.performKeyEquivalent(with: event(kVK_ANSI_V, .command, "v")) && picker.search.isEmpty && app.panel != nil)
+    press(kVK_Escape, held: true)
+    precondition(picker.settings != nil)
+    // a click may take the focus
+    app.panel!.makeFirstResponder(nil)
+    press(kVK_Escape)
+    turn(0.5)
+    precondition(picker.settings == nil && height() == full && app.panel!.frame.maxY == top, "back: \(picker.settings == nil) \(height()), not \(full)")
+    app.panel!.sendEvent(event(kVK_ANSI_D, [], "d"))
+    precondition(picker.search == "d" && app.panel!.field === field && (field as? NSTextField)?.currentEditor() != nil)
+    press(kVK_Escape)
+    let first = picker.highlighted
+    press(kVK_DownArrow)
+    precondition(picker.highlighted != first && picker.current != nil)
+
+    // the second half of a double click on the gear, or on Back
+    pause()
+    picker.clickSettings()
+    picker.clickBack()
+    precondition(picker.settings != nil)
+    pause()
+    picker.clickBack()
+    picker.clickSettings()
+    precondition(picker.settings == nil)
+    picker.openSettings()
+
+    // Tab goes round, also backwards, and every control has a name
+    precondition(page.focus == nil && page.controls == [.keys, .login, .design(.new), .design(.classic), .update, .app("a"), .app("b"), .app("c"), .back])
+    precondition(page.controls.map(page.label) == ["Change the shortcut, now Control Option O", "Open at login", "New design", "Classic design", "Check for updates", "Reset Atlas", "Reset Bell", "Reset Chess", "Back"])
+    press(kVK_Tab, flags: .shift)
+    precondition(page.focus == .back)
+    press(kVK_Tab)
+    precondition(page.focus == .keys)
+
+    // the shortcut: Esc leaves it, a plain key is not enough, and the same keys end it too
+    let controlOption: NSEvent.ModifierFlags = [.control, .option]
+    precondition(page.keys == "⌃⌥O" && page.keysText.seen == "Opens the window" && !page.canResetKeys)
+    use(.keys)
+    precondition(page.isRecording && page.keys == "Press keys" && page.keysText.seen == "Esc cancels, Delete turns it off")
+    press(kVK_Space, held: true)
+    precondition(page.keysText.seen == "Esc cancels, Delete turns it off")
+    press(kVK_ANSI_S)
+    precondition(page.isRecording && page.keysText == ("Add ⌃, ⌥ or ⌘.", "Add Control, Option or Command."))
+    press(kVK_Escape)
+    precondition(!page.isRecording && page.keys == "⌃⌥O" && page.keysText.seen == "Opens the window" && tries == 1 && picker.settings != nil)
+    pause()
+    use(.keys)
+    app.keysPressed()
+    precondition(app.panel != nil && !page.isRecording && page.shortcut == .standard && held == ["⌃⌥O"])
+    pause()
+    use(.keys)
+    press(kVK_ANSI_O, flags: controlOption)
+    precondition(!page.isRecording && tries == 1 && held == ["⌃⌥O"] && stored == nil)
+
+    // still held down after recording: it may count as pressed, but closes nothing until it is let go
+    var isDown = true
+    app.isDown = { _ in isDown }
+    pause()
+    use(.keys)
+    press(kVK_ANSI_O, flags: controlOption)
+    app.keysPressed()
+    precondition(app.panel != nil, "the held keys closed it")
+    turn(0.1)
+    app.keysPressed()
+    precondition(app.panel != nil, "the held keys closed it")
+    pause()
+    isDown = false
+    turn(0.1)
+    app.keysPressed()
+    precondition(app.panel == nil)
+    app.build(all)
+    picker.openSettings()
+
+    // taken: the old ones stay
+    let sKey = Shortcut(event(kVK_ANSI_S, controlOption))!, cKey = Shortcut(event(kVK_ANSI_C, .command))!
+    taken = [sKey.title]
+    pause()
+    use(.keys)
+    press(kVK_ANSI_S, flags: controlOption)
+    precondition(!page.isRecording && page.keysText == ("Another app uses \(sKey.title)", "Another app uses \(sKey.spoken)") && page.keys == "⌃⌥O" && held == ["⌃⌥O"] && stored == nil && picker.shortcut == .standard)
+    // free: the new ones first, and they show everywhere
+    taken = []
+    pause()
+    use(.keys)
+    press(kVK_ANSI_S, flags: controlOption)
+    precondition(page.keys == sKey.title && page.keysText.seen == "Opens the window" && held == [sKey.title] && stored == sKey.text && picker.shortcut == sKey)
+    precondition(app.openItems().map(\.title) == ["Open", "Settings…"] && app.openItems()[0].keyEquivalent == sKey.menuKey && app.openItems()[0].keyEquivalentModifierMask == controlOption)
+    precondition(app.openItems()[1].keyEquivalent == "," && app.openItems()[1].keyEquivalentModifierMask == .command)
+    // ⌘ keys come another way, before the Edit menu
+    pause()
+    use(.keys)
+    precondition(app.panel!.performKeyEquivalent(with: event(kVK_ANSI_C, .command, "c")) && page.shortcut == cKey && held == [cKey.title] && stored == cKey.text)
+    // off, and back to the standard ones, first taken and then free
+    pause()
+    use(.keys)
+    press(kVK_Delete)
+    precondition(page.shortcut == nil && page.keys == "None" && page.keysText.seen == "Use the menu bar icon" && held.isEmpty && stored == "" && picker.shortcut == nil && app.openItems()[0].keyEquivalent.isEmpty)
+    app.takeKeys()
+    precondition(app.shortcut == nil && held.isEmpty)
+    taken = ["⌃⌥O"]
+    use(.resetKeys)
+    precondition(page.shortcut == nil && page.keysText.seen == "Another app uses ⌃⌥O" && stored == "")
+    taken = []
+    use(.resetKeys)
+    precondition(page.shortcut == .standard && held == ["⌃⌥O"] && stored == nil && !page.canResetKeys && page.focus == .keys)
+    // Back and closing end it
+    pause()
+    use(.keys)
+    let left = page
+    precondition(picker.back() && !left.isRecording)
+    picker.openSettings()
+    use(.keys)
+    let closed = page
+    precondition(closed.isRecording)
+    app.hide()
+    precondition(!closed.isRecording && app.panel == nil)
+    // taken since the last start: it says so, and the same keys can be tried again
+    app.register = { _ in nil }
+    app.takeKeys()
+    app.build(all)
+    picker.openSettings()
+    precondition(page.keys == "⌃⌥O" && page.keysText.seen == "Another app uses ⌃⌥O" && picker.shortcut == nil && app.openItems()[0].keyEquivalent.isEmpty)
+    app.register = { _ in {} }
+    use(.keys)
+    press(kVK_ANSI_O, flags: controlOption)
+    precondition(page.keysText.seen == "Opens the window" && picker.shortcut == .standard)
+
+    // open at login
+    use(.login)
+    precondition(login == .enabled && page.login == .enabled && page.loginText.isEmpty)
+    refuses = true
+    press(kVK_Space)
+    precondition(page.login == .enabled && page.loginText == "Could not turn it off")
+    refuses = false
+    press(kVK_Return)
+    precondition(login == .notRegistered && page.loginText.isEmpty)
+    // macOS refuses, because it is turned off there
+    (refuses, login) = (true, .requiresApproval)
+    page.press(.login)
+    precondition(page.login == .requiresApproval && page.loginText == "Turned off in System Settings" && opened == 0)
+    page.press(.login)
+    // a double click on the switch opens nothing
+    precondition(opened == 0 && app.panel != nil)
+    pause()
+    page.press(.login)
+    precondition(opened == 1 && app.panel == nil)
+
+    // the design counts from the next opening, and the window stays
+    app.build(all)
+    picker.openSettings()
+    let other: Design = isList ? .new : .classic
+    use(.design(design))
+    precondition(look == design.rawValue)
+    use(.design(other))
+    precondition(look == other.rawValue && page.design == other && picker.settings != nil && app.panel is ClassicPanel == isList)
+    app.hide()
+    app.build(all)
+    precondition(app.panel is ClassicPanel != isList)
+    app.hide()
+    look = design.rawValue
+    app.build(all)
+    picker.openSettings()
+
+    // updates: one question at a time, and a double click on Check opens nothing
+    precondition(page.update == "You have 1.3")
+    use(.update)
+    press(kVK_Space)
+    precondition(questions.count == 1 && page.update == "Checking…")
+    questions[0](nil)
+    precondition(page.update == "Could not check. Try again." && !page.isNewer)
+    pause()
+    page.press(.update)
+    questions[1]([1, 3])
+    precondition(page.update == "1.3 is the newest" && !page.isNewer)
+    pause()
+    page.press(.update)
+    questions[2]([1, 4])
+    page.press(.update)
+    precondition(page.update == "1.4 is ready" && page.isNewer && pages.isEmpty && questions.count == 3 && page.label(.update) == "Download the update")
+    pause()
+    page.press(.update)
+    precondition(pages == [newestRelease] && app.panel == nil)
+
+    // apps: the name of a speaker that is here has been kept, and after Reset the row stays
+    precondition(fake.saved["a"]?.speakerName == "Desk" && fake.saved["b"]?.speakerName == "Kitchen" && fake.saved["c"]?.speakerName == nil)
+    app.build(all)
+    picker.openSettings()
+    precondition(page.apps!.map(\.name) == ["Atlas", "Bell", "Chess"] && page.apps!.map(\.speaker) == ["Desk", "Kitchen, not connected", "Not connected"])
+    use(.app("a"))
+    precondition(fake.saved.keys.sorted() == ["b", "c"] && page.apps!.map(\.speaker) == [nil, "Kitchen, not connected", "Not connected"] && page.focus == .app("b") && app.panel != nil)
+    // not even a click that was already on its way
+    page.press(.app("a"))
+    use(.back)
+    picker.openSettings()
+    precondition(page.apps!.map(\.name) == ["Bell", "Chess"])
+    page.press(.app("b"))
+    page.press(.app("c"))
+    precondition(fake.saved.isEmpty && app.routes!.exists == (0, 0, false))
+    app.hide()
+    app.build(all)
+    picker.openSettings()
+    turn(0.5)
+    let empty = height()
+    precondition(page.apps?.isEmpty == true)
+    app.hide()
+    // macOS before 14.2
+    app.routes = nil
+    app.build(all)
+    picker.openSettings()
+    turn(0.5)
+    // in the new design the other column is the longer one, so the page is as high as before
+    precondition(page.apps == nil && page.controls.last == .back && (isList ? height() < empty : height() == empty))
+    app.hide()
+
+    // an app that is only there because of its choice goes with it: something is still chosen, and the list fits
+    for isPicking in [false, true] {
+        fake.saved = ["a": .init(speaker: "1", name: "Atlas"), "b": .init(speaker: "9", name: "Bell")]
+        app.routes = Routes(fake.world)
+        app.build(all)
+        app.panel!.stage?.open()
+        // with the keys, because Settings empties the search and that chooses again
+        for _ in 0..<4 where picker.current?.name != "Atlas" { picker.move(1) }
+        if isPicking { press(kVK_Return) }
+        turn(0.5)
+        let before = height()
+        precondition(isPicking ? picker.picking?.name == "Atlas" : picker.current?.name == "Atlas")
+        picker.openSettings()
+        page.press(.app("a"))
+        press(kVK_Escape)
+        turn(0.5)
+        precondition(picker.settings == nil && picker.current != nil, "nothing is chosen")
+        if isPicking {
+            precondition(picker.picking?.speaker == nil && picker.picking?.status == "Default" && picker.rows.filter(picker.isInUse).map(\.name) == ["Default"], "the old speaker is still in use")
+            press(kVK_Escape)
+            precondition(picker.picking == nil && picker.current != nil)
+        } else {
+            precondition(picker.apps.map(\.name) == ["Bell"] && (!isList || height() == before - Classic.row), "\(height()), before \(before)")
+            // also without Settings
+            app.routes!.clear("b")
+            precondition(picker.apps.isEmpty && picker.current != nil && (!isList || height() == before - 2 * Classic.row - Classic.header), "late: \(height()), before \(before)")
+        }
+        app.hide()
+    }
+
+    // letters still being composed do not come back after Settings
+    app.build(all)
+    let composing = app.panel!
+    precondition(composing.makeFirstResponder(composing.field))
+    let editor = composing.firstResponder as! NSTextView
+    editor.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+    turn()
+    precondition(editor.hasMarkedText())
+    picker.openSettings()
+    turn()
+    press(kVK_Escape)
+    turn()
+    precondition((composing.firstResponder as? NSTextView)?.hasMarkedText() != true && composing.field.map { ($0 as! NSTextField).stringValue } == "" && picker.search.isEmpty, "composing: \(editor.hasMarkedText()) \(editor.string)")
+    app.hide()
+
+    // the page leaves nothing behind
+    weak var panel: Panel?
+    weak var last: Settings?
+    autoreleasepool {
+        app.build(all)
+        picker.openSettings()
+        (panel, last) = (app.panel, page)
+        app.panel?.contentView?.layoutSubtreeIfNeeded()
+        app.hide()
+    }
+    let limit = Date(timeIntervalSinceNow: 5)
+    while panel != nil || last != nil, limit > .now { turn(0.01) }
+    precondition(panel == nil && last == nil)
 }
 
 /// Each group starts a line of its own, and what is left on the screen when the window closes.

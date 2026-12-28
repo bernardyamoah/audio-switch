@@ -5,10 +5,15 @@ import SwiftUI
 
 /// Raycast's layout: search on top, grouped rows, one action in a bar below, over a blurred backdrop.
 enum Classic {
-    static let width = 640.0, search = 56.0, row = 40.0, header = 30.0, edge = 8.0, bar = 40.0, radius = 14.0
+    static let width = 640.0, search = 56.0, row = 40.0, header = 30.0, edge = 8.0, bar = 40.0, radius = 14.0, design = 96.0
     // see-through enough for the blur, solid enough to read on any wallpaper
-    static let background = color(0xf6f6f6, 0x171717).opacity(0.86), foreground = color(0x121212, 0xf2f2f2), soft = color(0x5a5a5a, 0xa6a6a6)
+    static let paper = color(0xf6f6f6, 0x171717), background = paper.opacity(0.86), foreground = color(0x121212, 0xf2f2f2), soft = color(0x5a5a5a, 0xa6a6a6)
     static let chosen = veil(0.07, 0.1), pill = veil(0.06, 0.08), line = veil(0.1, 0.1)
+
+    @MainActor static func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(soft).lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, 10).frame(height: header).accessibilityAddTraits(.isHeader)
+    }
 
     private static func color(_ light: Int, _ dark: Int) -> Color {
         dynamic { isDark in
@@ -41,8 +46,6 @@ struct Backdrop: NSViewRepresentable {
 
 struct ClassicView: View {
     @Bindable var picker: Picker
-    /// Whether ⌃⌥O opens the window; another app may hold it.
-    let hotkey: Bool
 
     private var hint: String { picker.picking.map { _ in "Search speakers…" } ?? picker.place ?? "Search sound devices…" }
 
@@ -53,8 +56,11 @@ struct ClassicView: View {
             TextField("", text: $picker.search, prompt: Text(hint).foregroundStyle(Classic.soft))
                 .textFieldStyle(.plain).font(.system(size: 17)).padding(.horizontal, 18).frame(height: Classic.search)
                 .accessibilityLabel(picker.picking.map { "Search speakers for \($0.name)" } ?? picker.place ?? "Search sound devices")
+                .modifier(Titled(title: picker.settings == nil ? nil : "Settings", font: .system(size: 17), leading: 18))
             Rectangle().fill(Classic.line).frame(height: 1)
-            if let message = picker.message {
+            if let settings = picker.settings {
+                SettingsPage(settings: settings, isList: true).frame(maxHeight: .infinity)
+            } else if let message = picker.message {
                 VStack(spacing: 6) {
                     Text(message.title).font(.system(size: 14, weight: .medium)).multilineTextAlignment(.center)
                     Text(message.text).font(.system(size: 13)).foregroundStyle(Classic.soft).multilineTextAlignment(.center)
@@ -70,8 +76,7 @@ struct ClassicView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(sections, id: \.title) { section in
-                                Text(section.title).font(.system(size: 12, weight: .medium)).foregroundStyle(Classic.soft).lineLimit(1).truncationMode(.middle)
-                                    .padding(.horizontal, 10).frame(height: Classic.header).accessibilityAddTraits(.isHeader)
+                                Classic.heading(section.title)
                                 ForEach(section.rows) { row($0) }
                             }
                         }
@@ -140,12 +145,12 @@ struct ClassicView: View {
                 Text(problem).lineLimit(1).truncationMode(.middle)
             } else if let waiting = picker.waiting, picker.message == nil {
                 Text("Waiting for sound from \(waiting)…").lineLimit(1).truncationMode(.middle)
-            } else if picker.picking != nil {
+            } else if picker.picking != nil || picker.settings != nil {
                 Text("Esc goes back").foregroundStyle(Classic.soft).fixedSize()
             } else if picker.message != nil {
                 Text("Esc closes").foregroundStyle(Classic.soft).fixedSize()
-            } else if hotkey {
-                Text("⌃⌥O opens this").foregroundStyle(Classic.soft).accessibilityLabel("Control Option O opens this")
+            } else if let shortcut = picker.shortcut {
+                Text("\(shortcut.title) opens this").foregroundStyle(Classic.soft).fixedSize().accessibilityLabel("\(shortcut.spoken) opens this")
             } else {
                 Text("Sound").foregroundStyle(Classic.soft)
             }
@@ -164,16 +169,37 @@ struct ClassicView: View {
                 }
                 .buttonStyle(.plain)
             }
+            if let settings = picker.settings {
+                key("Back") { picker.clickBack() }.modifier(Focused(isOn: settings.focus == .back, radius: 7))
+            } else if picker.place == nil {
+                key("Settings", .gear) { picker.clickSettings() }.help("Settings (⌘,)").padding(.leading, 6)
+            }
         }
         .font(.system(size: 12)).padding(.leading, 18).padding(.trailing, 10).frame(height: Classic.bar)
         .background(Classic.pill)
         .overlay(alignment: .top) { Rectangle().fill(Classic.line).frame(height: 1) }
     }
+
+    private func key(_ title: String, _ icon: Solar? = nil, press: @escaping () -> Void) -> some View {
+        Button(action: press) {
+            HStack(spacing: 6) {
+                icon?.view(14, line: 1.9)
+                Text(title).fontWeight(.medium).fixedSize()
+            }
+            .foregroundStyle(Classic.soft).padding(.horizontal, 10).frame(height: 26).background(Classic.pill, in: .rect(cornerRadius: 7, style: .continuous))
+            .padding(.vertical, 7).contentShape(.rect)
+        }
+        .buttonStyle(Press()).padding(.vertical, -7).accessibilityLabel(title)
+    }
 }
 
 extension Picker {
-    /// For every device and app, so the window keeps its size while you type.
+    /// For every device and app, so the window keeps its size while you type; or for Settings.
     fileprivate var height: Double {
+        if let settings {
+            let apps = settings.apps.map { Classic.header + Double(max($0.count, 1)) * Classic.row } ?? 0
+            return Classic.search + Classic.bar + 2 * Classic.edge + Classic.header + 3 * Classic.row + Classic.design + apps
+        }
         let headers = Set(all.map(\.side)).count + (apps.isEmpty ? 0 : 1)
         return Classic.search + Classic.bar + 2 * Classic.edge + Double(max(all.count + apps.count, 1)) * Classic.row + Double(headers) * Classic.header
     }
@@ -182,19 +208,23 @@ extension Picker {
 final class ClassicPanel: Panel {
     private let tallest: Double
 
-    init(_ picker: Picker, hotkey: Bool, on screen: NSRect? = nil, done: @escaping () -> Void) {
+    init(_ picker: Picker, on screen: NSRect? = nil, done: @escaping () -> Void) {
         picker.isList = true
         let screen = screen ?? Spot.screenUnderMouse?.visibleFrame ?? .zero
         tallest = min(480, screen.height * 0.8)
         let height = min(picker.height + 1, tallest)
         super.init(picker, NSRect(x: screen.midX - Classic.width / 2, y: screen.maxY - screen.height * 0.2 - height, width: Classic.width, height: height),
-                   ClassicView(picker: picker, hotkey: hotkey), at: .floating, done: done)
+                   ClassicView(picker: picker), at: .floating, done: done)
         hasShadow = true
+        picker.resize = { [weak self] in self?.fit() }
     }
 
     /// The window grows downwards, so the devices stay where they are.
     override func show(_ apps: [AppRow]) {
         super.show(apps)
+        fit()
+    }
+    private func fit() {
         let height = min(picker.height + 1, tallest)
         setFrame(NSRect(x: frame.minX, y: frame.maxY - height, width: frame.width, height: height), display: true)
     }

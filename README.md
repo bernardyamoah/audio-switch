@@ -9,14 +9,14 @@ A small Mac app to pick the sound output or microphone, for the whole Mac or for
 
 The window grows out of the top edge of the screen, or out of the notch. It has three groups: Output, Input and Apps. The card of an output shows its volume. An orange dot and the words In use mark the output and the microphone in use, and the filled card is the one that Return chooses. Bluetooth devices that report their battery show it in percent. With up to three outputs their cards are large. On a screen with a notch the window is always black. Elsewhere it is black or white, like the rest of your Mac. With Reduce Motion on, it only fades.
 
-It needs macOS 14 or later, and has only been tested on macOS 27. It goes online only when you press Check for Updates, which asks GitHub for the newest version and nothing else. While its window is closed it only waits for the hotkey, unless you have given an app its own speaker.
+It needs macOS 14 or later, and has only been tested on macOS 27. It goes online only when you check for updates, which asks GitHub for the newest version and nothing else. While its window is closed it only waits for the hotkey, unless you have given an app its own speaker.
 
 On Windows? See [Audio Switch for Windows](windows/README.md).
 
 ## Set up
 
-1. Download `Audio-Switch-Mac.zip` from the [latest release](https://github.com/bernardyamoah/audio-switch/releases/latest) and open it.
-2. Move Audio Switch to your Applications folder and open it. The window opens.
+1. Download `Audio-Switch-Mac.dmg` from the [latest release](https://github.com/bernardyamoah/audio-switch/releases/latest) and open it.
+2. Drag Audio Switch onto the Applications folder next to it, then open it from Applications. The window opens.
 3. From then on, ⌃⌥O (Control, Option and O) opens and closes the window from any app.
 
 The app is not notarised by Apple, so macOS blocks it the first time. Open System Settings, Privacy & Security, scroll down and press Open Anyway. Do this only if you got it from this repo or built it yourself.
@@ -26,9 +26,11 @@ The app is not notarised by Apple, so macOS blocks it the first time. Open Syste
 - The arrow keys or Tab move, Return switches, Esc clears the search or closes. In the Classic look, Up, Down and Tab move, and Esc goes back.
 - The next output is already highlighted, so the hotkey and then Return swaps between two.
 - Virtual devices such as BlackHole come last among the outputs and among the microphones.
-- Click the menu bar icon to open the window. Right-click it to turn on Open at Login, to check for updates, or to quit. Under Design in that menu you can go back to the Classic look, a list in the middle of the screen. The choice counts from the next opening, and New brings the present look back. If there is a newer version, Check for Updates offers to open its download page. It installs nothing by itself.
+- Click the menu bar icon to open the window. Right-click it to turn on Open at Login, to check for updates, or to quit. Under Design in that menu you can go back to the Classic look, a list in the middle of the screen. The choice counts from the next opening, and New brings the present look back. Settings, in the same menu, has these choices too. If there is a newer version, Check for Updates offers to open its download page. It installs nothing by itself.
 
-While it runs, Audio Switch takes ⌃⌥O before other apps. If another app has already claimed it for itself, the menu bar icon says so when you point at it, and you open the window with a click on it.
+**Settings.** Press ⌘, while the window is open, or click the gear at the top. In the Classic look it is the Settings button at the bottom. There you can change the shortcut, Open at Login and the look, check for updates, and see which apps have their own speaker and reset them. Esc goes back.
+
+While it runs, Audio Switch takes its shortcut before other apps, ⌃⌥O unless you change it. If another app has already claimed it for itself, the menu bar icon says so when you point at it. Then open the window with a click on the icon, and choose other keys in Settings.
 
 To remove it, turn off Open at Login, quit, and delete the app. `defaults delete com.bernardyamoah.audio-switch` removes what it saved.
 
@@ -40,7 +42,7 @@ This part is a beta. Music can go to one speaker while everything else stays on 
 2. Choose a speaker and press Return. Default makes the app follow the Mac again.
 3. The first time, press Continue. Then macOS asks whether Audio Switch may record audio. Choose Allow.
 
-Esc goes back to the first view, and so does the back button, which only the New look has. Backspace does the same when the search is empty.
+Esc goes back to the first view, and so does the back button, which only the New look has there. Backspace does the same when the search is empty.
 
 **The permission.** macOS has no setting for one app's speaker, so Audio Switch receives that app's sound and plays it on the speaker you chose. macOS calls that recording. The sound is never saved or sent, and only the apps you give a speaker are touched. If you refuse, the app stays where it was. You can change your answer in System Settings, Privacy & Security, Screen & System Audio Recording. If you take it away while an app plays on its speaker, macOS may let that go on until Audio Switch is opened again. The app can also be silent for up to 5 seconds and then go on playing on the Mac's output. Its card says Waiting for sound. After you allow it again, open the window once, or restart Audio Switch.
 
@@ -71,7 +73,7 @@ You need Xcode 16 or later. Quit Audio Switch first if it is running. This check
 git clone https://github.com/bernardyamoah/audio-switch.git && cd audio-switch && ./build.sh
 ```
 
-`./build.sh some-folder` puts it there instead. `./build.sh --zip some-folder` also makes the zip for a release, and only works with the certificate the releases are signed with. `Sources/route.c` is in C because it runs on the sound thread, which may not wait for anything. `swift design/icon.swift` draws the icon again. The app's program with `picture some-folder` draws the pictures of the window.
+`./build.sh some-folder` puts it there instead. `./build.sh --zip some-folder` also makes the disk image and the zip for a release. It needs [uv](https://docs.astral.sh/uv/), and only works with the certificate the releases are signed with. `Sources/route.c` is in C because it runs on the sound thread, which may not wait for anything. `swift design/icon.swift` draws the icon again. The app's program with `picture some-folder` draws the pictures of the window.
 
 ## Licence
 

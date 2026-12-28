@@ -43,6 +43,7 @@ enum Solar: String {
     case search = "M18.5 18.5L22 22|M21 11.5A9.5 9.5 0 1 1 2 11.5A9.5 9.5 0 1 1 21 11.5Z"
     case back = "M15 5L9 12L15 19"
     case window = "M2 12C2 7.28595 2 4.92893 3.46447 3.46447C4.92893 2 7.28595 2 12 2C16.714 2 19.0711 2 20.5355 3.46447C22 4.92893 22 7.28595 22 12C22 16.714 22 19.0711 20.5355 20.5355C19.0711 22 16.714 22 12 22C7.28595 22 4.92893 22 3.46447 20.5355C2 19.0711 2 16.714 2 12ZM12 6H12.0001|M2 9.5H9M9 9.5H22M9 9.5V21.9799M9 6H9.0001M6 6H6.0001"
+    case gear = "M15 12A3 3 0 1 1 9 12A3 3 0 1 1 15 12Z|M13.765 2.152C13.398 2 12.932 2 12 2s-1.398 0-1.765.152a2 2 0 0 0-1.083 1.083c-.092.223-.129.484-.143.863a1.617 1.617 0 0 1-.79 1.353 1.617 1.617 0 0 1-1.567.008c-.336-.178-.579-.276-.82-.308a2 2 0 0 0-1.478.396C4.040 5.790 3.806 6.193 3.340 7s-.7 1.210-.751 1.605a2 2 0 0 0 .396 1.479c.148.192.355.353.676.555.473.297.777.803.777 1.361s-.304 1.064-.777 1.360c-.321.203-.529.364-.676.556a2 2 0 0 0-.396 1.479c.052.394.285.798.750 1.605.467.807.700 1.210 1.015 1.453a2 2 0 0 0 1.479.396c.240-.032.483-.130.819-.308a1.617 1.617 0 0 1 1.567.008c.483.280.770.795.790 1.353.014.380.050.640.143.863a2 2 0 0 0 1.083 1.083C10.602 22 11.068 22 12 22s1.398 0 1.765-.152a2 2 0 0 0 1.083-1.083c.092-.223.129-.483.143-.863.020-.558.307-1.074.790-1.353a1.617 1.617 0 0 1 1.567-.008c.336.178.579.276.819.308a2 2 0 0 0 1.479-.396c.315-.242.548-.646 1.014-1.453s.700-1.210.751-1.605a2 2 0 0 0-.396-1.479c-.148-.192-.355-.353-.676-.555A1.617 1.617 0 0 1 19.562 12c0-.558.304-1.064.777-1.360.321-.203.529-.364.676-.556a2 2 0 0 0 .396-1.479c-.052-.394-.285-.798-.750-1.605-.467-.807-.700-1.210-1.015-1.453a2 2 0 0 0-1.479-.396c-.240.032-.483.130-.820.308a1.617 1.617 0 0 1-1.566-.008 1.617 1.617 0 0 1-.790-1.353c-.014-.380-.050-.640-.143-.863a2 2 0 0 0-1.083-1.083Z"
 
     func image(_ size: Double, line: Double = 1.5) -> NSImage {
         let lines = rawValue.split(separator: "|")
@@ -139,6 +140,15 @@ final class Picker {
     var message: Message? { didSet { turned = .now; if let message { say("\(message.title) \(message.text)") } } }
     /// The app whose sound is on its way to its speaker.
     var waiting: String? { didSet { turned = .now; if let waiting { say("Waiting for sound from \(waiting)") } } }
+    /// The page in place of the cards. Made anew at each opening.
+    private(set) var settings: Settings?
+    @ObservationIgnored var makeSettings: () -> Settings? = { nil }
+    /// Told when that page comes or goes, for the classic window.
+    @ObservationIgnored var resize: () -> Void = {}
+    /// Letters an input method is still composing would come back after that page.
+    @ObservationIgnored var endComposing: () -> Void = {}
+    /// The keys that open the window. None if there are none, or another app has them.
+    var shortcut: Shortcut?
     let choose: (Device) -> Void
     /// Gives an app a speaker, or with none lets it follow the computer.
     @ObservationIgnored var assign: (AppRow, Device?) -> Void = { _, _ in }
@@ -174,10 +184,10 @@ final class Picker {
         message ?? waiting.map { Message(title: "Waiting for sound from \($0)", other: "Cancel") } ?? problem.map { Message(title: $0, action: "OK", other: nil) }
     }
     /// Where the user is, if there is a way back from it.
-    var place: String? { picking?.name ?? (message?.leave == nil ? nil : "Update") }
+    var place: String? { settings != nil ? "Settings" : picking?.name ?? (message?.leave == nil ? nil : "Update") }
     /// What Return does.
     var action: String? {
-        if waiting != nil { return nil }
+        if waiting != nil || settings != nil { return nil }
         if let message { return message.action }
         return switch (current, picking) {
         case (nil, _): nil
@@ -198,6 +208,7 @@ final class Picker {
     func stop() {
         reader?.terminate()
         reader = nil
+        settings?.stopRecording()
         volumeChanged = nil
         all.forEach { $0.followVolume(false) }
         if waiting != nil { cancel(true) }
@@ -235,8 +246,18 @@ final class Picker {
 
     /// How the choices are doing may change while the window is open.
     func refresh(_ apps: [AppRow]) {
+        let isResized = apps.count != self.apps.count
         if apps != self.apps { self.apps = apps }
-        if let now = apps.first(where: { $0.app.key == picking?.app.key }), now != picking { picking = now }
+        // one that was only there because of its choice goes with it
+        if let old = picking {
+            let now = apps.first { $0.app.key == old.app.key } ?? AppRow(app: old.app, name: old.name)
+            if now != old { picking = now }
+        }
+        if current == nil, let first = rows.first {
+            highlighted = first.id
+            if settings == nil { announce(or: "") }
+        }
+        if isResized { resize() }
     }
 
     /// To the next card, or to the next line as far along as that one goes.
@@ -298,6 +319,21 @@ final class Picker {
     }
     func clickBack() { if Date.now.timeIntervalSince(turned) > NSEvent.doubleClickInterval { _ = back() } }
 
+    func clickSettings() { if Date.now.timeIntervalSince(turned) > NSEvent.doubleClickInterval { openSettings() } }
+
+    /// Not in place of a question or its answer.
+    func openSettings() {
+        guard settings == nil, message == nil, waiting == nil, let new = makeSettings() else { return }
+        new.leave = { [weak self] in _ = self?.back() }
+        endComposing()
+        search = ""
+        problem = nil
+        settings = new
+        turned = .now
+        resize()
+        say("Settings")
+    }
+
     private func use(_ row: Row) {
         switch (row, picking) {
         case (.app(let app), _): turn(to: app)
@@ -310,7 +346,13 @@ final class Picker {
 
     /// Whether there was something to go back from.
     func back() -> Bool {
-        if waiting != nil {
+        if let settings {
+            settings.stopRecording()
+            self.settings = nil
+            turned = .now
+            resize()
+            announce(or: "")
+        } else if waiting != nil {
             waiting = nil
             message = nil
             cancel(false)
@@ -345,8 +387,9 @@ final class Picker {
         let kind = switch current { case .device(let device): ", \(device.side.title)"; case .app: ", App"; default: "" }
         say(start + (current.map { row in "\(row.name)\(kind)\(details(row).map { ", \($0)" }.joined())" } ?? none))
     }
-    private func say(_ text: String) { if !text.isEmpty { AccessibilityNotification.Announcement(text).post() } }
 }
+
+@MainActor func say(_ text: String) { if !text.isEmpty { AccessibilityNotification.Announcement(text).post() } }
 
 /// Where the window hangs: the whole screen, how high its notch is, and how much of its width is free to the left of that.
 struct Spot {
@@ -395,9 +438,15 @@ final class Stage {
         if !Motion.isReduced { withAnimation(.spring(Motion.close)) { progress = 0 } }
         withAnimation(Motion.leave) { shown = 0 }
     }
-    func turn(to view: String) { if let height = heights[view] { grow(to: height, for: view) } }
+    /// The one that is coming or here. One that leaves may still report its height.
+    @ObservationIgnored private var view: String?
+    func turn(to view: String) {
+        self.view = view
+        if let height = heights[view] { grow(to: height, for: view) }
+    }
     func grow(to height: Double, for view: String) {
         heights[view] = height
+        guard view == self.view else { return }
         Motion.play(progress == 0 || self.height == 0 || Motion.isReduced ? nil : .spring(Motion.open)) { self.height = height }
     }
 }
@@ -495,6 +544,29 @@ struct Swap: Transition {
     }
 }
 
+/// A title over the search field, which is out of use then but keeps the focus.
+struct Titled: ViewModifier {
+    let title: String?, font: Font
+    var leading = 0.0
+    func body(content: Content) -> some View {
+        content.opacity(title == nil ? 1 : 0).accessibilityHidden(title != nil)
+            .overlay(alignment: .leading) { if let title { Text(title).font(font).padding(.leading, leading).accessibilityAddTraits(.isHeader) } }
+    }
+}
+
+/// The line above a group.
+struct Heading: View {
+    let title: String, icon: Solar
+    var body: some View {
+        HStack(spacing: 6) {
+            icon.view(15)
+            Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+        }
+        .foregroundStyle(Style.soft).padding(.leading, 6).frame(height: Style.header)
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+    }
+}
+
 struct PickerView: View {
     @Bindable var picker: Picker
     let stage: Stage
@@ -504,21 +576,23 @@ struct PickerView: View {
 
     var body: some View {
         let sections = picker.sections, note = picker.note, away = Motion.isReduced ? 0 : 1 - stage.shown
-        let view = note.map { "note \($0.title)" } ?? (sections.isEmpty ? "nothing" : "cards \(picker.picking?.app.key ?? "")")
+        let view = picker.settings.map { _ in "settings" } ?? note.map { "note \($0.title)" } ?? (sections.isEmpty ? "nothing" : "cards \(picker.picking?.app.key ?? "")")
         let shell = Shell(spot: spot, progress: stage.progress, height: stage.height)
         VStack(alignment: .leading, spacing: Style.gap) {
             // only fades, because the blur could disturb the field
             strip.opacity(stage.shown)
             ZStack(alignment: .top) {
                 Group {
-                    if let note { self.note(note) } else if sections.isEmpty { nothing } else { cards(sections, view) }
+                    if let settings = picker.settings {
+                        Capped(height: spot.tallest - spot.strip - Style.gap - 3) { SettingsPage(settings: settings, isList: false) }
+                    } else if let note { self.note(note) } else if sections.isEmpty { nothing } else { cards(sections, view) }
                 }
                 .onGeometryChange(for: Double.self) { $0.size.height } action: { stage.grow(to: 3 + spot.strip + Style.gap + $0, for: view) }
                 .id(view)
                 .transition(Swap())
             }
             .animation(Motion.swap, value: view)
-            .onChange(of: view) {
+            .onChange(of: view, initial: true) {
                 stage.turn(to: view)
                 // the click may have taken the pressed card away
                 isPressed = false
@@ -539,13 +613,18 @@ struct PickerView: View {
         HStack(spacing: 10) {
             if picker.place != nil {
                 Button { picker.clickBack() } label: { Solar.back.view(16).frame(width: Style.strip, height: Style.strip).background(Style.card, in: .circle).contentShape(.circle) }
-                    .buttonStyle(Press()).accessibilityLabel("Back")
+                    .buttonStyle(Press()).accessibilityLabel("Back").modifier(Focused(isOn: picker.settings?.focus == .back, radius: Style.strip / 2))
             } else {
                 Solar.search.view(18).foregroundStyle(Style.soft).padding(.leading, 6)
             }
             TextField("", text: $picker.search, prompt: picker.place.map { Text($0).foregroundStyle(Style.foreground) } ?? Text("Search").foregroundStyle(Style.soft))
                 .textFieldStyle(.plain).font(.system(size: 14, weight: picker.place != nil && picker.search.isEmpty ? .semibold : .regular)).tint(Style.orange)
                 .accessibilityLabel(picker.picking.map { "Search speakers for \($0.name)" } ?? picker.place ?? "Search sound devices")
+                .modifier(Titled(title: picker.settings == nil ? nil : "Settings", font: .system(size: 14, weight: .semibold)))
+            if picker.place == nil {
+                Button { picker.clickSettings() } label: { Solar.gear.view(18).frame(width: Style.strip, height: Style.strip).background(Style.card, in: .circle).contentShape(.circle) }
+                    .buttonStyle(Press()).accessibilityLabel("Settings").help("Settings (⌘,)")
+            }
         }
         .padding(.horizontal, Style.edge).frame(width: spot.free, height: spot.strip)
     }
@@ -646,12 +725,7 @@ struct PickerView: View {
 
     private func header(_ title: String) -> some View {
         let icon: Solar = switch title { case Side.output.title: .speaker; case Side.input.title: .microphone; default: .window }
-        return HStack(spacing: 6) {
-            icon.view(15)
-            Text(title).font(.system(size: 13, weight: .semibold))
-        }
-        .foregroundStyle(Style.soft).padding(.leading, 6).frame(height: Style.header)
-        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+        return Heading(title: title, icon: icon)
     }
 
     private func card(_ row: Row, isBig: Bool, _ view: String) -> some View {
@@ -796,6 +870,12 @@ class Panel: Hanging, NSWindowDelegate {
         (view.sizingOptions, view.safeAreaRegions) = ([], [])
         contentView = view
         delegate = self
+        picker.endComposing = { [weak self] in
+            guard let text = self?.firstResponder as? NSTextView, text.hasMarkedText() else { return }
+            text.inputContext?.discardMarkedText()
+            text.unmarkText()
+            text.string = ""
+        }
     }
 
     convenience init(_ picker: Picker, on spot: Spot = .underMouse, done: @escaping () -> Void) {
@@ -831,15 +911,39 @@ class Panel: Hanging, NSWindowDelegate {
     // SwiftUI's own focus is lost when it is set before the window is key
     func windowDidBecomeKey(_ notification: Notification) { if let field { makeFirstResponder(field) } }
 
+    // ⌘ keys come here first, and then to the Edit menu. While Settings is open none of them is for the search field
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, let settings = picker.settings else { return super.performKeyEquivalent(with: event) }
+        press(event, in: settings)
+        return true
+    }
+
+    private func press(_ event: NSEvent, in settings: Settings) {
+        // a key still held down was for what it has just changed
+        if settings.isRecording { if !event.isARepeat { settings.record(event) }; return }
+        switch event.keyCode {
+        case 48: settings.move(event.modifierFlags.contains(.shift) ? -1 : 1)
+        case 125: settings.move(1)
+        case 126: settings.move(-1)
+        case 36, 49, 76: if !event.isARepeat { settings.press() }
+        case 53: if !event.isARepeat { _ = picker.back() }
+        default: break
+        }
+    }
+
     // before the search field, which would move its cursor
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown || event.type == .rightMouseDown {
             // on the shadow, which is not clear enough to let it through, it is a click elsewhere
             return isInside(event.locationInWindow) ? super.sendEvent(event) : leave()
         }
+        if event.type == .keyDown, let settings = picker.settings { return press(event, in: settings) }
+        // a click on a page may have taken the focus from the field
+        if event.type == .keyDown, !(firstResponder is NSTextView), let field { makeFirstResponder(field) }
         // while an input method is composing, these keys belong to it
         let composing = (firstResponder as? NSTextView)?.hasMarkedText() == true
         guard event.type == .keyDown, !composing else { return super.sendEvent(event) }
+        if event.modifierFlags.contains(.command), event.charactersIgnoringModifiers == "," { return picker.openSettings() }
         switch event.keyCode {
         case 125: picker.move(1, byLine: true)
         case 126: picker.move(-1, byLine: true)

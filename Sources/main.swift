@@ -1,4 +1,6 @@
 import AppKit
+import Carbon.HIToolbox
+import ServiceManagement
 import SwiftUI
 
 // Audio Switch.app. For the build and for debugging, its program also takes: check|list|picture FOLDER
@@ -47,6 +49,8 @@ import SwiftUI
     checkRoutes()
     checkDesign()
     Design.allCases.forEach(checkWindow)
+    checkShortcut()
+    Design.allCases.forEach(checkSettings)
     checkLeaving()
     checkUpdate()
     print("ok")
@@ -98,9 +102,9 @@ import SwiftUI
         panel.picker.stop()
     }
     func drawClassic(_ name: String, _ all: [Device], _ apps: [AppRow], isDark: Bool = true, _ change: (Picker) -> Void = { _ in }) {
-        let picker = Picker(all) { _ in }, panel = ClassicPanel(picker, hotkey: true, on: NSRect(x: 0, y: 0, width: 1512, height: 948)) {}
+        let picker = Picker(all) { _ in }, panel = ClassicPanel(picker, on: NSRect(x: 0, y: 0, width: 1512, height: 948)) {}
         panel.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        picker.batteries = ["A": 80]
+        (picker.batteries, picker.shortcut) = (["A": 80], .standard)
         if !apps.isEmpty { panel.show(apps) }
         change(picker)
         write("classic-\(name)", panel.frame.size, isDark: isDark, [seen(panel, after: 0.6)])
@@ -157,6 +161,46 @@ import SwiftUI
         $0.message = permission
     }
     drawClassic("update", [], []) { $0.message = update }
+
+    typealias Choice = Settings.Choice
+    let two = [Choice(id: "no.such.Film", name: "Film", speaker: "Studio Headphones"), Choice(id: "no.such.Music", name: "Music", speaker: "Desk Speaker")]
+    let away = [two[0], Choice(id: two[1].id, name: two[1].name, speaker: "Kitchen Speaker, not connected")]
+    let long = "An app with a name that goes on for much longer than the card is wide", worst = (1...7).map { Choice(id: "no.such.\($0)", name: "\($0) \(long)", speaker: "\(long), not connected") }
+    func page(_ shortcut: Shortcut? = .standard, _ design: Design = .new, login: SMAppService.Status = .enabled, apps: [Choice]? = two, then change: @escaping (Settings) -> Void = { _ in }) -> (Picker) -> Void {
+        { picker in
+            let settings = Settings(shortcut, design: design, login: login, own: "1.3", apps: apps)
+            settings.changeKeys = { _ in false }
+            settings.findUpdate = { $0(UpdateAnswer(newest: [1, 4], own: [1, 3])) }
+            picker.makeSettings = { settings }
+            picker.openSettings()
+            change(settings)
+        }
+    }
+    func typed(_ code: Int, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))!
+    }
+    let ours = Shortcut(kVK_ANSI_S, [.control, .option], "S"), large = Shortcut(kVK_F12, [.control, .option, .shift, .command], "F12")
+    let record: (Settings) -> Void = { $0.press(.keys) }, taken: (Settings) -> Void = { $0.press(.keys); $0.record(typed(kVK_F12, [.control, .option, .shift, .command])) }
+    draw("settings-dark", few, apps, change: page())
+    draw("settings-light", few, apps, isDark: false, change: page())
+    draw("settings-notch", few, apps, notch: true, change: page())
+    draw("settings-recording", few, apps, change: page(then: record))
+    draw("settings-taken", few, apps, isDark: false, change: page(then: taken))
+    draw("settings-none", few, apps, change: page(nil, apps: []))
+    draw("settings-login-off", few, apps, isDark: false, change: page(ours, login: .requiresApproval))
+    draw("settings-away-update", few, apps, change: page(login: .notRegistered, apps: away) { $0.press(.update) })
+    draw("settings-worst", few, apps, isDark: false, height: 600, change: page(large, login: .requiresApproval, apps: worst, then: taken))
+    draw("settings-no-apps", few, [], height: 560, change: page(apps: nil))
+    draw("settings-tab", few, apps, isDark: false, change: page { settings in (1...4).forEach { _ in settings.move(1) } })
+    drawClassic("settings-dark", few, apps, page(.standard, .classic))
+    drawClassic("settings-light", few, apps, isDark: false, page(.standard, .classic))
+    drawClassic("settings-recording", few, apps, page(.standard, .classic, then: record))
+    drawClassic("settings-taken", few, apps, isDark: false, page(.standard, .classic, then: taken))
+    drawClassic("settings-none", few, apps, page(nil, .classic, apps: []))
+    drawClassic("settings-login-off", few, apps, isDark: false, page(ours, .classic, login: .requiresApproval))
+    drawClassic("settings-away-update", few, apps, page(.standard, .classic, login: .notRegistered, apps: away) { $0.press(.update) })
+    drawClassic("settings-worst", few, apps, isDark: false, page(large, .classic, login: .requiresApproval, apps: worst, then: taken))
+    drawClassic("settings-no-apps", few, [], isDark: false, page(.standard, .classic, apps: nil))
 }
 
 let command = CommandLine.arguments.dropFirst().first ?? ""

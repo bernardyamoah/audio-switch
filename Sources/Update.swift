@@ -25,12 +25,15 @@ func isLater(_ one: [Int], than other: [Int]) -> Bool {
 
 struct UpdateAnswer: Equatable {
     var title = "Could not check for updates", text = "Check your internet connection, then try again.", isNewer = false
+    /// For Settings, where the row already says Updates.
+    var short = "Could not check. Try again."
 
     init(newest: [Int]?, own: [Int]?) {
         guard let newest, let own else { return }
         func name(_ version: [Int]) -> String { version.map(String.init).joined(separator: ".") }
         isNewer = isLater(newest, than: own)
         title = isNewer ? "Audio Switch \(name(newest)) is ready" : "Audio Switch is up to date"
+        short = isNewer ? "\(name(newest)) is ready" : "\(name(own)) is the newest"
         text = "You have \(name(own))."
     }
 }

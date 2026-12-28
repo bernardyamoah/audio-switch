@@ -15,7 +15,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The last window, while its closing is still to be seen.
     private(set) var leaving: Leaving?
     private var closed = Date.distantPast
-    private var hotkey = false
+    /// The keys the user wants, or none.
+    private(set) var shortcut: Shortcut? = .standard { didSet { showKeys() } }
+    /// Lets go of the keys. None if another app has them.
+    private var release: (() -> Void)?
+    /// The keys, if they work.
+    private var held: Shortcut? { release == nil ? nil : shortcut }
     /// Apps with their own speaker. macOS before 14.2 cannot do it, and then the window has no apps.
     var routes: Routes?
     var findApps: (@escaping @MainActor ([String: SoundApp]) -> Void) -> Void = { done in
@@ -29,6 +34,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var readDesign: () -> String? = { UserDefaults.standard.string(forKey: "design") }
     var writeDesign: (String) -> Void = { UserDefaults.standard.set($0, forKey: "design") }
     var design: Design { readDesign().flatMap(Design.init) ?? .new }
+    var readShortcut: () -> String? = { UserDefaults.standard.string(forKey: "shortcut") }
+    var writeShortcut: (String?) -> Void = { UserDefaults.standard.set($0, forKey: "shortcut") }
+    /// Takes the keys, and returns what lets go of them. This old call is the one that needs no Accessibility permission.
+    var register: (Shortcut) -> (() -> Void)? = { shortcut in
+        var key: EventHotKeyRef?
+        let id = EventHotKeyID(signature: 0x4153_5754, id: UInt32(shortcut.code << 16 | shortcut.carbonFlags))
+        // exclusive: otherwise it succeeds even when another app holds the keys and we would never hear them
+        guard RegisterEventHotKey(UInt32(shortcut.code), UInt32(shortcut.carbonFlags), id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &key) == noErr, let key else { return nil }
+        return { UnregisterEventHotKey(key) }
+    }
+    /// The icon shows the keys; the self-check has no icon.
+    private var showKeys: () -> Void = {}
+    var readLogin: () -> SMAppService.Status = { SMAppService.mainApp.status }
+    var switchLogin: (Bool) throws -> Void = { if $0 { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+    var openLogin: () -> Void = { SMAppService.openSystemSettingsLoginItems() }
+    var isDown: (Shortcut) -> Bool = { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0.code)) }
+    /// Runs until the keys that were just recorded are let go. Held down, they may count as pressed again.
+    private var stillDown: Timer?
+    var own = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     var present: (Panel) -> Void = { panel in
         NSApp.unhideWithoutActivation()
         panel.makeKeyAndOrderFront(nil)
@@ -53,13 +77,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var icon = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        registerKey()
+        hearKeys()
+        takeKeys()
         if #available(macOS 14.2, *) { routes = Routes(.real) }
         NSApp.mainMenu = editMenu()
         let image = Solar.speaker.image(18, line: 1.9)
         image.accessibilityDescription = "Audio Switch"
         icon.button?.image = image
-        icon.button?.toolTip = hotkey ? "Audio Switch (⌃⌥O)" : "Audio Switch (another app uses ⌃⌥O)"
+        showKeys = { [weak self] in
+            guard let self else { return }
+            icon.button?.toolTip = held.map { "Audio Switch (\($0.title))" } ?? shortcut.map { "Audio Switch (another app uses \($0.title))" } ?? "Audio Switch"
+        }
+        showKeys()
         icon.button?.target = self
         icon.button?.action = #selector(iconClicked)
         icon.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
@@ -79,17 +108,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }
 
-    /// Control-Option-O from any app. This old call is the one that needs no Accessibility permission.
-    private func registerKey() {
+    private func hearKeys() {
         var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.toggle() }
+            MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.keysPressed() }
             return noErr
         }, 1, &pressed, nil, nil)
-        var key: EventHotKeyRef?
-        let id = EventHotKeyID(signature: 0x4153_5754, id: 1)
-        // exclusive: otherwise it succeeds even when another app holds the keys and we would never hear them
-        hotkey = RegisterEventHotKey(UInt32(kVK_ANSI_O), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &key) == noErr
+    }
+    /// macOS keeps the keys from the window, also while it waits for new ones. The same ones again change nothing.
+    func keysPressed() {
+        guard stillDown == nil else { return }
+        guard let settings = panel?.picker.settings, settings.isRecording else { return toggle() }
+        settings.stopRecording()
+        if let shortcut { waitForRelease(shortcut) }
+    }
+    private func waitForRelease(_ keys: Shortcut) {
+        stillDown?.invalidate()
+        stillDown = nil
+        guard isDown(keys) else { return }
+        stillDown = Routes.timer(0.05, true) { [weak self] in
+            guard let self, !isDown(keys) else { return }
+            stillDown?.invalidate()
+            stillDown = nil
+        }
+    }
+
+    func takeKeys() {
+        let wanted = Shortcut.read(readShortcut())
+        release = wanted.flatMap(register)
+        shortcut = wanted
+    }
+
+    /// Whether the new keys could be had. Until then the old ones stay, so that nobody else can take them.
+    private func change(to new: Shortcut?) -> Bool {
+        if new == nil || new != held {
+            let next = new.flatMap(register)
+            guard new == nil || next != nil else { return false }
+            release?()
+            release = next
+        }
+        shortcut = new
+        writeShortcut(new == .standard ? nil : new?.text ?? "")
+        panel?.picker.shortcut = held
+        if let new { waitForRelease(new) }
+        return true
     }
 
     @objc private func iconClicked() {
@@ -100,18 +162,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let menu = NSMenu()
-        let open = menu.addItem(withTitle: "Open", action: #selector(show), keyEquivalent: hotkey ? "o" : "")
-        open.keyEquivalentModifierMask = [.control, .option]
+        openItems().forEach(menu.addItem)
         menu.addItem(designItem())
         let login = menu.addItem(withTitle: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        login.state = readLogin() == .enabled ? .on : .off
         let update = menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate), keyEquivalent: "")
-        [open, login, update].forEach { $0.target = self }
+        [login, update].forEach { $0.target = self }
         icon.menu = menu
         icon.button?.performClick(nil)
         icon.menu = nil
+    }
+
+    func openItems() -> [NSMenuItem] {
+        let open = NSMenuItem(title: "Open", action: #selector(show), keyEquivalent: held?.menuKey ?? ""), settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        if let held { open.keyEquivalentModifierMask = held.flags }
+        [open, settings].forEach { $0.target = self }
+        return [open, settings]
     }
 
     func designItem() -> NSMenuItem {
@@ -131,10 +199,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleLogin() {
-        let app = SMAppService.mainApp
         do {
-            if app.status == .enabled { try app.unregister() } else { try app.register() }
-        } catch where app.status != .requiresApproval {
+            try switchLogin(readLogin() != .enabled)
+        } catch where readLogin() != .requiresApproval {
             let alert = NSAlert(error: error)
             // seen even if macOS does not bring the app to the front
             alert.window.level = .floating
@@ -145,18 +212,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.hide(nil)
         } catch {}
         // turned off in System Settings: only the user can turn it on again, there
-        if app.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        if readLogin() == .requiresApproval { openLogin() }
     }
 
     /// The only thing that goes online, and only when pressed.
     @objc func checkForUpdates() {
         guard !isChecking else { return }
         isChecking = true
-        findNewest { [weak self] newest in
-            let own = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            self?.answer = UpdateAnswer(newest: newest, own: own.flatMap { versionNumbers($0) })
+        findUpdate { [weak self] in
+            self?.answer = $0
             self?.tellAnswer()
         }
+    }
+    private func findUpdate(_ done: @escaping @MainActor (UpdateAnswer) -> Void) {
+        let own = own.flatMap { versionNumbers($0) }
+        findNewest { done(UpdateAnswer(newest: $0, own: own)) }
     }
 
     /// Not while the window is open: it would take the place of the cards.
@@ -189,16 +259,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func toggle() { if panel == nil { show() } else { hide() } }
 
-    @objc func show() {
+    @objc func show() { open() }
+    @objc func showSettings() { open(atSettings: true) }
+
+    private func open(atSettings: Bool = false) {
         if let message = NSApp.modalWindow {
             // it waits for an answer first
             NSApp.unhideWithoutActivation()
             NSApp.activate()
             return message.makeKeyAndOrderFront(nil)
         }
-        guard panel == nil else { return }
-        build(Side.allCases.flatMap(devices))
-        if let panel { present(panel) }
+        let isNew = panel == nil
+        if isNew { build(Side.allCases.flatMap(devices)) }
+        if atSettings { panel?.picker.openSettings() }
+        if isNew, let panel { present(panel) }
     }
 
     /// For an opening from Finder or Spotlight.
@@ -209,28 +283,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func window(_ picker: Picker) -> Panel {
         let done: () -> Void = { [weak self] in self?.hide() }
-        return design == .classic ? ClassicPanel(picker, hotkey: hotkey, done: done) : Panel(picker, done: done)
+        picker.shortcut = held
+        return design == .classic ? ClassicPanel(picker, done: done) : Panel(picker, done: done)
     }
 
     func build(_ all: [Device]) {
         let picker = Picker(all) { [weak self] in self?.choose($0) }
         panel = window(picker)
         if all.contains(where: { $0.kind == .bluetooth }) { picker.readBluetooth() }
-        guard routes != nil else { return }
+        picker.makeSettings = { [weak self] in self?.settings(all) }
+        guard let routes else { return }
+        routes.remember(speakerNames(all))
         picker.assign = { [weak self] in self?.assign($0, $1) }
         picker.cancel = { [weak self] closing in
             self?.panel?.settling = false
             if closing { self?.routes?.leave() } else { self?.routes?.cancel() }
         }
         picker.isFinding = true
-        routes?.retry()
+        routes.retry()
         findApps { [weak self, weak panel] apps in
             guard let self, let panel else { return }
             panel.show(rows(apps, all))
-            routes?.onChange = { [weak self, weak panel] in
+            self.routes?.onChange = { [weak self, weak panel] in
                 if let self, let panel { panel.picker.refresh(rows(apps, all)) }
             }
         }
+    }
+
+    private func speakerNames(_ devices: [Device]) -> [String: String] {
+        Dictionary(devices.filter { $0.side == .output }.map { ($0.uid, $0.name) }) { first, _ in first }
+    }
+
+    /// What the page shows from now on, also after a Reset.
+    private func settings(_ devices: [Device]) -> Settings {
+        let here = speakerNames(devices)
+        let apps = routes?.choices.map { key, choice in
+            Settings.Choice(id: key, name: choice.name, speaker: here[choice.speaker] ?? choice.speakerName.map { "\($0), not connected" } ?? "Not connected")
+        }
+        .sorted { ($0.name.localizedLowercase, $0.id) < ($1.name.localizedLowercase, $1.id) }
+        let settings = Settings(shortcut, isHeld: release != nil, design: design, login: readLogin(), own: own, apps: apps)
+        settings.changeKeys = { [weak self] in self?.change(to: $0) ?? false }
+        (settings.readLogin, settings.switchLogin) = (readLogin, switchLogin)
+        settings.openLogin = { [weak self] in
+            self?.hide()
+            self?.openLogin()
+        }
+        settings.chooseDesign = { [weak self] in self?.writeDesign($0.rawValue) }
+        settings.findUpdate = { [weak self] in self?.findUpdate($0) }
+        settings.download = { [weak self] in
+            self?.hide()
+            self?.browse(newestRelease)
+        }
+        settings.resetApp = { [weak self] in self?.routes?.clear($0) }
+        return settings
     }
 
     /// Those with sound, and any the user has set, so that each choice can be undone.
@@ -275,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         picker.waiting = row.name
         // macOS's question takes the focus, which must not close the window
         panel.settling = first
-        routes.choose(row.app, name: row.name, device.uid) { [weak self, weak panel] outcome in
+        routes.choose(row.app, name: row.name, device.uid, speakerName: device.name) { [weak self, weak panel] outcome in
             guard let self, let panel, self.panel === panel else { return }
             picker.waiting = nil
             panel.settling = false
