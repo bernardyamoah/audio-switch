@@ -4,7 +4,7 @@ use crate::cards::{self, Cards, SHELL_CLASS, shell_proc};
 use crate::classic::{self, Classic};
 use crate::sound::{self, Sound};
 use crate::update::{self, Version};
-use crate::{Icon, List, Row, Segment, Step, segments, solar};
+use crate::{Greeting, Icon, List, Row, Segment, Step, greeting, is_inside, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
@@ -79,6 +79,30 @@ fn ask(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Audio Switch"), style | MB_SETFOREGROUND) }
 }
 
+/// Whether to start with Windows. None if the question could not be shown; closing it is a no.
+fn offer_start(hotkey: bool) -> Option<bool> {
+    let buttons = [(IDYES, w!("Yes")), (IDNO, w!("Not now"))].map(|(id, text)| TASKDIALOG_BUTTON { nButtonID: id.0, pszButtonText: text });
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: w!("Audio Switch"),
+        pszMainInstruction: w!("Start Audio Switch with Windows?"),
+        pszContent: if hotkey {
+            w!("Then Ctrl + Alt + O works after every restart.")
+        } else {
+            w!("Then its icon is there after every restart.")
+        },
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        // a Return held too long as the file was opened must not change what starts with Windows
+        nDefaultButton: IDNO.0,
+        ..Default::default()
+    };
+    let mut answer = 0;
+    unsafe { TaskDialogIndirect(&config, Some(&mut answer), None, None) }.ok()?;
+    Some(answer == IDYES.0)
+}
+
 pub fn run() {
     let quiet = std::env::args_os().any(|a| a == "--hidden");
     unsafe {
@@ -97,7 +121,15 @@ pub fn run() {
         match start() {
             Ok(app) => {
                 if !quiet {
-                    open(app);
+                    if !cfg!(feature = "demo") {
+                        app.greet();
+                    }
+                    if IsWindow(Some(app.window)).as_bool() {
+                        open(app);
+                    } else {
+                        // quit from the menu meanwhile; again, in case the question took the message for that
+                        PostQuitMessage(0);
+                    }
                 }
                 let mut message = MSG::default();
                 while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -252,6 +284,33 @@ impl App {
         result
     }
 
+    /// After a restart nothing would say why the hotkey is dead, so this asks once. The hotkey opens the
+    /// window in front of the question, and the answer to a check for updates waits for it.
+    fn greet(&self) {
+        match greeting(is_temporary(), starts_with_windows(), turned_off_in_windows(), was_asked()) {
+            Greeting::Nothing => {}
+            Greeting::Move => self.tell_to_move(),
+            Greeting::Ask => {
+                let answer = self.hold_answer(|| offer_start(self.hotkey));
+                // to quit is no answer
+                if !unsafe { IsWindow(Some(self.window)) }.as_bool() {
+                    return;
+                }
+                match answer {
+                    Some(true) => choose_start(true),
+                    Some(false) => remember_asked(),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn tell_to_move(&self) {
+        let text = "Audio Switch is in a temporary folder, which Windows empties. \
+                    Take Audio Switch.exe out of the zip and put it in a folder where it can stay.";
+        self.hold_answer(|| ask(text, MB_ICONINFORMATION));
+    }
+
     /// Does nothing if there is none, or if it still has to wait.
     fn show_answer(&self) {
         let _ = unsafe { PostMessageW(Some(self.window), UPDATE, WPARAM(0), LPARAM(0)) };
@@ -310,9 +369,8 @@ impl App {
             let _ = DestroyMenu(menu);
             match picked {
                 1 => open(self),
-                2 if set_start_with_windows(!starts).is_err() => {
-                    say("Windows did not let Audio Switch change whether it starts with Windows.")
-                }
+                2 if !starts && is_temporary() => self.tell_to_move(),
+                2 => choose_start(!starts),
                 3 => drop(DestroyWindow(self.window)),
                 4 => self.check_for_updates(),
                 5 | 6 if set_classic(picked == 6).is_err() => say("Windows did not let Audio Switch save the design."),
@@ -344,6 +402,13 @@ fn starts_with_windows() -> bool {
     read.is_ok() && start_command().is_some_and(|command| text.starts_with(&command)) && !turned_off_in_windows()
 }
 
+/// Opened inside a zip, the file is only a copy in a folder that Windows empties.
+fn is_temporary() -> bool {
+    // the real ones, because the path of that folder is often in the old short form
+    let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
+    std::env::current_exe().is_ok_and(|file| is_inside(&real(file).to_string_lossy(), &real(std::env::temp_dir()).to_string_lossy()))
+}
+
 fn turned_off_in_windows() -> bool {
     let mut state = [0u8; 64];
     let mut size = state.len() as u32;
@@ -367,10 +432,29 @@ fn set_start_with_windows(on: bool) -> Result<()> {
     }
 }
 
-/// Our own key. It is there only while the older design is chosen, so there is nothing to clean up otherwise.
+/// What the person chose, which is also the answer to the question about it.
+fn choose_start(on: bool) {
+    if set_start_with_windows(on).is_err() {
+        say("Windows did not let Audio Switch change whether it starts with Windows.");
+    }
+    remember_asked();
+}
+
+/// Our own key. It holds that the question about starting with Windows was answered, and the older design
+/// while that is chosen.
 const OWN: PCWSTR = w!("Software\\Audio Switch");
+const ASKED: PCWSTR = w!("Asked");
 const DESIGN: PCWSTR = w!("Design");
 const CLASSIC: PCWSTR = w!("Classic");
+
+fn was_asked() -> bool {
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN, ASKED, RRF_RT_REG_DWORD, None, None, None) }.is_ok()
+}
+
+/// If this fails, it only asks again.
+fn remember_asked() {
+    let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN, ASKED, REG_DWORD.0, Some(&1u32 as *const u32 as _), 4) };
+}
 
 /// Anything else means the new design.
 fn is_classic() -> bool {
@@ -383,7 +467,7 @@ fn is_classic() -> bool {
 fn set_classic(on: bool) -> Result<()> {
     unsafe {
         if !on {
-            return match RegDeleteKeyW(HKEY_CURRENT_USER, OWN) {
+            return match RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN, DESIGN) {
                 ERROR_FILE_NOT_FOUND => Ok(()),
                 result => result.ok(),
             };

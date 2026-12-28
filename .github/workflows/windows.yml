@@ -252,7 +252,8 @@ jobs:
                   IntPtr menu = SendMessage(window, 0x1E1, IntPtr.Zero, IntPtr.Zero);
                   var text = new System.Text.StringBuilder(100);
                   GetMenuString(menu, item, text, text.Capacity, 0x400);
-                  return text + ((GetMenuState(menu, item, 0x400) & 1) != 0 ? ", grey" : "");
+                  uint state = GetMenuState(menu, item, 0x400);
+                  return text + ((state & 1) != 0 ? ", grey" : "") + ((state & 8) != 0 ? ", ticked" : "");
               }
           }
           '@
@@ -551,9 +552,17 @@ jobs:
               if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
           }
 
-          # what the app stores of the choice between the two designs
+          # what the app stores: the choice between the two designs, and that it has asked about starting with Windows
           $own = "HKCU:\Software\Audio Switch"
-          if (Test-Path $own) { Remove-Item $own }
+          function Clear-Own { if (Test-Path $own) { Remove-Item $own } }
+          function Get-Own([string]$value) { (Get-ItemProperty $own -ErrorAction Ignore).$value }
+          # as if that was answered long ago
+          function Reset-Own {
+              Clear-Own
+              New-Item $own | Out-Null
+              Set-ItemProperty $own Asked 1 -Type DWord
+          }
+          Reset-Own
           [Win]::Animate($true)
           # over a remote connection the app does not move either
           $isAnimated = [Win]::IsAnimated()
@@ -751,19 +760,19 @@ jobs:
           function Test-Design {
               try {
                   Set-Design "c"
-                  if ((Get-ItemProperty $own).Design -ne "Classic") { throw "The choice of design was not stored" }
+                  if ((Get-Own "Design") -ne "Classic") { throw "The choice of design was not stored" }
                   $classic = $true
                   Close-Picker (Open-Picker)
                   Set-Design "n"
-                  if (Test-Path $own) { throw "The new design leaves something stored" }
+                  if ($null -ne (Get-Own "Design")) { throw "The new design leaves something stored" }
+                  if ((Get-Own "Asked") -ne 1) { throw "The choice of design took the answer about starting with Windows away" }
                   $classic = $false
                   Close-Picker (Open-Picker)
-                  New-Item $own | Out-Null
                   Set-ItemProperty $own Design "Something else"
                   Close-Picker (Open-Picker)
               } finally {
                   # or a fault here would leave the rest with the wrong design
-                  if (Test-Path $own) { Remove-Item $own }
+                  Reset-Own
               }
           }
           function Test-Idle([string]$when, [int]$most) {
@@ -1091,7 +1100,139 @@ jobs:
           }
           Stop-App
           # the option for the tests must leave the user's choice alone
-          if (Test-Path $own) { Add-Wrong "A choice of design was stored" }
+          if ($null -ne (Get-Own "Design")) { Add-Wrong "A choice of design was stored" }
+
+          # what a person sees who starts it for the first time; the exe for people, as the demo never asks
+          $name = "first-start"
+          $isDemo = $false
+          $exe = "$(Resolve-Path target/release/audio-switch.exe)"
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $approved = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+          function Get-Run { (Get-ItemProperty $run -ErrorAction Ignore)."Audio Switch" }
+          function Clear-Start {
+              Clear-Own
+              foreach ($key in $run, $approved) { Remove-ItemProperty $key "Audio Switch" -ErrorAction Ignore }
+          }
+          function Start-Shown([string]$file = $exe) {
+              $app = Start-Process $file -PassThru
+              $null = $app.Handle
+              $app
+          }
+          function Wait-Box {
+              Wait-Until { [Win]::Shown($app.Id, "#32770").Length } "Nothing was asked or said"
+              Start-Sleep -Milliseconds 500
+              $boxes = [Win]::Shown($app.Id, "#32770")
+              if ($boxes.Length -ne 1) { throw "There are $($boxes.Length) questions" }
+              if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "The window did not wait for the answer" }
+              $boxes[0]
+          }
+          function Wait-NoBox { Wait-Until { -not [Win]::Shown($app.Id, "#32770").Length } "The question did not close" }
+          # the window that opens after it, or at once if there is nothing to ask
+          function Assert-Opens([string]$when) {
+              Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The window did not open $when"
+              Start-Sleep 1
+              if ([Win]::Shown($app.Id, "#32770").Length) { throw "It asks $when" }
+              Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
+          }
+          function Assert-Stored($command, $asked, [string]$when) {
+              if ((Get-Run) -ne $command) { throw "Windows would start '$(Get-Run)' $when" }
+              if ((Get-Own "Asked") -ne $asked) { throw "The answer stored is '$(Get-Own "Asked")' $when" }
+          }
+          # the message that tells a button of this kind of question to be pressed: 6 is Yes, 7 is Not now
+          function Send-Answer($box, [int]$button) {
+              [Win]::PostMessage($box, 0x466, [IntPtr]$button, $none) | Out-Null
+              Wait-NoBox
+          }
+          $folder = Join-Path ([IO.Path]::GetTempPath()) "Temp1_Audio-Switch-Windows.zip"
+          try {
+              Clear-Start
+              $app = Start-Shown
+              $box = Wait-Box
+              Save-Picture $box "first-start-question"
+              if ([Win]::GetForegroundWindow() -ne $box) { throw "The question is not in front" }
+              # the hotkey still opens the window, and the question stays
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x312, $none, $none) | Out-Null
+              Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The hotkey did not open the window"
+              Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
+              $box = Wait-Box
+              Send-Answer $box 7
+              Assert-Opens "after Not now"
+              Assert-Stored $null 1 "after Not now"
+              Stop-App
+              $app = Start-Shown
+              Assert-Opens "again after Not now"
+              Stop-App
+
+              # closing it is an answer too
+              Clear-Start
+              $app = Start-Shown
+              [Win]::PostMessage((Wait-Box), 0x10, $none, $none) | Out-Null
+              Wait-NoBox
+              Assert-Opens "after the question was closed"
+              Assert-Stored $null 1 "after the question was closed"
+              Stop-App
+
+              # but to quit is none
+              Clear-Start
+              $app = Start-Shown
+              $null = Wait-Box
+              Stop-App
+              Assert-Stored $null $null "after quitting"
+
+              $app = Start-Hidden
+              if ([Win]::Shown($app.Id, "#32770").Length) { throw "It asks although it starts hidden" }
+              Stop-App
+              Assert-Stored $null $null "after a hidden start"
+
+              $app = Start-Shown
+              Send-Answer (Wait-Box) 6
+              Assert-Opens "after Yes"
+              $command = "`"$exe`" --hidden"
+              Assert-Stored $command 1 "after Yes"
+              Open-Menu
+              $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 1)
+              if ($item -ne "Start with Windows, ticked") { throw "The menu says '$item' after Yes" }
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
+              Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close"
+              Stop-App
+
+              # already on, or switched off in Task Manager, which is an answer
+              Clear-Own
+              $app = Start-Shown
+              Assert-Opens "although it is on"
+              Stop-App
+              if (-not (Test-Path $approved)) { New-Item $approved -Force | Out-Null }
+              Set-ItemProperty $approved "Audio Switch" ([byte[]](3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) -Type Binary
+              $app = Start-Shown
+              Assert-Opens "although it was switched off in Task Manager"
+              Stop-App
+              Assert-Stored $command $null "after it was switched off in Task Manager"
+
+              # as if opened inside the zip; the path of this folder has a short name in it here
+              Clear-Start
+              New-Item -ItemType Directory $folder -Force | Out-Null
+              Copy-Item $exe "$folder/Audio Switch.exe"
+              $app = Start-Shown "$folder/Audio Switch.exe"
+              $box = Wait-Box
+              Save-Picture $box "first-start-move"
+              if ([Win]::Message($box) -notlike "*temporary folder*out of the zip*") { throw "In a temporary folder it says '$([Win]::Message($box))'" }
+              Close-Answer $box
+              Assert-Opens "after it said to move"
+              # S is for "Start with Windows"
+              Open-Menu
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x102, [IntPtr][int][char]"s", $none) | Out-Null
+              $box = Wait-Box
+              if ([Win]::Message($box) -notlike "*temporary folder*out of the zip*") { throw "The menu in a temporary folder says '$([Win]::Message($box))'" }
+              Close-Answer $box
+              Stop-App
+              Assert-Stored $null $null "from a temporary folder"
+          } catch {
+              Add-Wrong "${name}: $_"
+              if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          } finally {
+              Clear-Start
+              Remove-Item $folder -Recurse -Force -ErrorAction Ignore
+          }
           if ($wrong.Count) { throw ($wrong -join "`n") }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

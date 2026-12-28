@@ -4,7 +4,7 @@ A small window at the bottom of the screen to pick the sound output or microphon
 
 ## Run
 
-Download `Audio-Switch-Windows.zip` from the [latest release](https://github.com/bernardyamoah/audio-switch/releases/latest), take `Audio Switch.exe` out of it and start it. The window opens, and a speaker icon appears next to the clock. Windows may hide new icons behind the small arrow there.
+Download `Audio-Switch-Windows.zip` from the [latest release](https://github.com/bernardyamoah/audio-switch/releases/latest), take `Audio Switch.exe` out of it, put it in a folder where it can stay, and start it. The first time it asks whether to start with Windows, so that Ctrl + Alt + O also works after a restart. Then the window opens, and a speaker icon appears next to the clock. Windows may hide new icons behind the small arrow there.
 
 Windows may warn you the first time, because the file is not signed. Choose More info, then Run anyway, only if you got it from this repo or built it yourself.
 
@@ -12,11 +12,15 @@ Windows may warn you the first time, because the file is not signed. Choose More
 - The first output not in use is already highlighted, so the hotkey and then Return swaps between two.
 - Click the icon to open the window. Right-click it to start Audio Switch with Windows, to check for updates, or to quit.
 - Prefer the look of version 1.2, a list in the middle of the screen? Right-click the icon and choose Design, then Classic. It counts from the next time the window opens, and New brings the cards back.
-- If you move the file, tick Start with Windows again.
+- It asks about starting with Windows only once. You can change that at any time in the icon's menu, and if you move the file, tick Start with Windows again.
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only things it can save are the Start with Windows setting and the Classic design. To remove it, set your apps back to Default (see below), untick Start with Windows, choose the New design, quit, and delete the file.
+It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only things it saves are the Start with Windows setting, that you have answered the question about it, and the Classic design if you choose it. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file. What is left is one small registry key, which this command removes:
+
+```
+reg delete "HKCU\Software\Audio Switch" /f
+```
 
 ## One app on its own speaker
 

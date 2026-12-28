@@ -104,6 +104,30 @@ fn scrolled(places: &[Place], view: f32, before: f32, card: Option<(Place, f32)>
     shown.min(end - view).max(0.0)
 }
 
+/// What to say when a person starts the program, before the window opens.
+#[derive(Debug, PartialEq)]
+enum Greeting {
+    /// Whether to start with Windows. Only once, as the menu has it too.
+    Ask,
+    /// That the file has to move first, because Windows will empty the folder it is in.
+    Move,
+    Nothing,
+}
+
+fn greeting(is_temporary: bool, starts: bool, turned_off: bool, was_asked: bool) -> Greeting {
+    match (is_temporary, starts || turned_off || was_asked) {
+        (true, _) => Greeting::Move,
+        (false, true) => Greeting::Nothing,
+        (false, false) => Greeting::Ask,
+    }
+}
+
+/// Whether a file is somewhere in a folder, for Windows, where capitals make no difference.
+fn is_inside(file: &str, folder: &str) -> bool {
+    let (file, folder) = (file.to_lowercase(), folder.to_lowercase());
+    file.strip_prefix(folder.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Side {
     Output,
@@ -788,6 +812,25 @@ mod tests {
         assert_eq!(file_name(file), "Racing.Game");
         assert_eq!(session_file("{0.0.0.00000000}.{1}|#%b{2}"), None);
         assert_eq!(session_file(""), None);
+    }
+
+    #[test]
+    fn asks_once_and_only_for_a_file_that_stays() {
+        assert_eq!(greeting(false, false, false, false), Greeting::Ask);
+        for (starts, turned_off, was_asked) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            assert_eq!(greeting(false, starts, turned_off, was_asked), Greeting::Nothing);
+            assert_eq!(greeting(true, starts, turned_off, was_asked), Greeting::Move);
+        }
+        assert_eq!(greeting(true, false, false, false), Greeting::Move);
+    }
+
+    #[test]
+    fn finds_a_file_in_a_folder() {
+        let temporary = r"\\?\C:\Users\Ama\AppData\Local\Temp";
+        assert!(is_inside(r"\\?\C:\Users\Ama\AppData\Local\Temp\Temp1_Audio.zip\Audio Switch.exe", temporary));
+        assert!(is_inside(r"\\?\c:\users\AMA\appdata\local\temp\a.exe", &format!("{temporary}\\")));
+        assert!(!is_inside(r"\\?\C:\Users\Ama\AppData\Local\Temporary\a.exe", temporary));
+        assert!(!is_inside(r"\\?\C:\Users\Ama\Downloads\Audio Switch.exe", temporary));
     }
 
     #[test]
