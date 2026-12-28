@@ -21,4 +21,13 @@ const matching = (devices, search) => {
 // the one after the current, so opening the window and pressing Return switches
 const nextAfter = (devices, id) => devices[(devices.findIndex((device) => device.id === id) + 1) % devices.length]
 
+// left and right go through every card, up and down keep the column; past the last comes the first
+const moveIn = (rows, id, key) => {
+  if (key === 'ArrowRight') return nextAfter(rows.flat(), id)
+  if (key === 'ArrowLeft') return nextAfter(rows.flat().reverse(), id)
+  const at = rows.findIndex((row) => row.some((card) => card.id === id))
+  const next = rows.at((at + (key === 'ArrowDown' ? 1 : -1)) % rows.length)
+  return next[Math.min(rows[at].findIndex((card) => card.id === id), next.length - 1)]
+}
+
 document.documentElement.classList.add(`on-${systemOf(navigator)}`)
