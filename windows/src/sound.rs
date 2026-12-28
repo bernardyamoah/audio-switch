@@ -6,7 +6,7 @@ pub use real::{Sound, apps, assign, icon, output, switch};
 
 #[cfg(not(feature = "demo"))]
 mod real {
-    use crate::{App, Device, Icon, Side, file_name, pack, session_file, shared_name, unpack};
+    use crate::{App, Device, Icon, Side, file_name, is_headphones, pack, session_file, shared_name, unpack};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::{
@@ -356,13 +356,13 @@ mod real {
             let store = device.OpenPropertyStore(STGM_READ);
             let read = |key| store.as_ref().ok().and_then(|s| s.GetValue(key).ok());
             let name = read(&PKEY_Device_FriendlyName).and_then(|v| BSTR::try_from(&v).ok()).map(|n| n.to_string());
-            let form = read(&PKEY_AudioEndpoint_FormFactor).and_then(|v| u32::try_from(&v).ok()).map(|f| EndpointFormFactor(f as i32));
+            let form = read(&PKEY_AudioEndpoint_FormFactor).and_then(|v| u32::try_from(&v).ok());
             let volume = if side == Side::Output { device.Activate(CLSCTX_ALL, None).ok() } else { None };
             let device = Device {
                 id,
                 side,
                 name: name.filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown device".into()),
-                headphones: form == Some(Headphones) || form == Some(Headset),
+                headphones: is_headphones(form),
                 current: false,
                 volume: None,
                 muted: false,
@@ -616,7 +616,8 @@ mod real {
 /// Made-up devices and apps. Switching only moves "in use" or the app's speaker. With
 /// AUDIO_SWITCH_DEMO=awkward there are many apps with long names, and none can be set, except
 /// Chrome, which is only partly set; with AUDIO_SWITCH_DEMO=slow it takes three seconds to find the
-/// apps, and with AUDIO_SWITCH_DEMO=slow-icons to read their icons.
+/// apps, and with AUDIO_SWITCH_DEMO=slow-icons to read their icons. With AUDIO_SWITCH_DEMO=few there
+/// are only three devices.
 #[cfg(feature = "demo")]
 mod demo {
     use crate::{App, Device, Icon, Side, icon};
@@ -644,7 +645,7 @@ mod demo {
         };
         let mut apps = vec![app("Chrome", None), app("Racing Game", Some("0")), app("Spotify", Some("1"))];
         if is("awkward") {
-            apps.extend((1..=12).map(|n| app(&format!("The Extraordinarily Long Name of Video Meeting Program Number {n}"), Some("2"))));
+            apps.extend((1..=18).map(|n| app(&format!("The Extraordinarily Long Name of Video Meeting Program Number {n}"), Some("2"))));
         }
         apps
     }
@@ -675,7 +676,7 @@ mod demo {
                 volume,
                 muted,
             };
-            made_up.into_iter().enumerate().map(device).collect()
+            made_up.into_iter().enumerate().map(device).filter(|d| !is("few") || matches!(d.id.as_str(), "0" | "1" | "3")).collect()
         }
     }
 
@@ -694,7 +695,7 @@ mod demo {
             }
             let folder = std::env::var("ProgramFiles").unwrap_or_default();
             icon::of_file(&format!("{folder}\\Google\\Chrome\\Application\\chrome.exe"), side)
-        } else if app.key.ends_with(" 12") {
+        } else if app.key.ends_with(" 18") {
             icon::of_store("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", side)
         } else {
             None

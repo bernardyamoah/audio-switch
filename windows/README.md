@@ -1,6 +1,6 @@
 # Audio Switch for Windows
 
-A small window to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
+A small window at the bottom of the screen to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
 
 ## Run
 
@@ -8,33 +8,34 @@ Download `Audio-Switch-Windows.zip` from the [latest release](https://github.com
 
 Windows may warn you the first time, because the file is not signed. Choose More info, then Run anyway, only if you got it from this repo or built it yourself.
 
-- Up, Down or Tab moves, Return switches, Esc clears the search or closes.
+- The arrow keys or Tab move (in the Classic design Up, Down or Tab), Return switches, Esc clears the search or closes. Shift or Ctrl with Left or Right is for the text you type.
 - The first output not in use is already highlighted, so the hotkey and then Return swaps between two.
 - Click the icon to open the window. Right-click it to start Audio Switch with Windows, to check for updates, or to quit.
+- Prefer the look of version 1.2, a list in the middle of the screen? Right-click the icon and choose Design, then Classic. It counts from the next time the window opens, and New brings the cards back.
 - If you move the file, tick Start with Windows again.
 
 If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
 
-It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only thing it can save is the Start with Windows setting. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file.
+It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only things it can save are the Start with Windows setting and the Classic design. To remove it, set your apps back to Default (see below), untick Start with Windows, choose the New design, quit, and delete the file.
 
 ## One app on its own speaker
 
-This part is a beta. Music can go to one speaker and a game to another. Under Apps, the window lists each app that has sound open, even if it is quiet right now, and the speaker it is set to. An app without an icon of its own shows a small window.
+This part is a beta. Music can go to one speaker and a game to another. Under Apps, the window shows each app that has sound open, even if it is quiet right now, with the speaker it is set to. An app without an icon of its own shows a small window.
 
 1. Choose the app and press Return.
 2. Choose a speaker and press Return. Default makes the app follow the computer again.
 
-Esc goes back to the first list. So does Backspace when the search is empty.
+Esc or the round button goes back to the first view. So does Backspace when the search is empty.
 
-- Windows remembers the choice, also after a restart. Audio Switch saves nothing.
-- A closed app is not in the list. To set it back to Default, open it and play something first. Or press Reset in Windows' Volume mixer (Settings, System, Sound), which resets every app.
+- Windows remembers the choice, also after a restart. Audio Switch does not save it.
+- A closed app is not shown. To set it back to Default, open it and play something first. Or press Reset in Windows' Volume mixer (Settings, System, Sound), which resets every app.
 - Windows keeps the choice for the app's program file. An app that updates into a new folder can lose it.
-- Apps that run inside the same program, such as WebView2 or Java, can show up as one row and share one speaker.
+- Apps that run inside the same program, such as WebView2 or Java, can show up as one app and share one speaker.
 - The choice is for the whole app. You can't send one Chrome tab to a different speaker from the others.
 - An app that is already playing may stay on its old speaker. Windows moves some sound at once and leaves the rest to the app. If the sound stays put, restart the app.
 - An app with its own speaker setting may ignore this one.
 - An app shows Not connected if its speaker is away. Until it is back, Windows normally plays the app on the default.
-- This uses a part of Windows that Microsoft does not document, so an update could break it. If Windows does not have it, the Apps list is not shown.
+- This uses a part of Windows that Microsoft does not document, so an update could break it. If Windows does not have it, no apps are shown.
 
 ## Build
 
@@ -58,7 +59,7 @@ It was written without a Windows computer. These need a try on a real one:
 - two apps playing on two speakers at the same time
 - a program that runs from a network drive
 - unplugging a device while the window is open
-- screens with different scaling
+- screens with different scaling, and how smoothly the window moves on them
 - typing with an input method, such as Japanese
 - Narrator
 - Windows 10

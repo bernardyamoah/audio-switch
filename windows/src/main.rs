@@ -6,7 +6,12 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod cards;
+#[cfg(windows)]
+mod classic;
+#[cfg(windows)]
 mod icon;
+mod motion;
 #[cfg(all(test, windows, not(feature = "demo")))]
 mod player;
 #[cfg(windows)]
@@ -25,6 +30,8 @@ mod solar {
     pub const SPEAKER: &str = "M16 14C16 16.2091 14.2091 18 12 18C9.79086 18 8 16.2091 8 14C8 11.7909 9.79086 10 12 10C14.2091 10 16 11.7909 16 14ZM10 6H14|M12 22C8.22876 22 6.34315 22 5.17157 20.8284C4 19.6569 4 17.7712 4 14V10C4 6.22876 4 4.34315 5.17157 3.17157C6.34315 2 8.22876 2 12 2C15.7712 2 17.6569 2 18.8284 3.17157C20 4.34315 20 6.22876 20 10V14C20 17.7712 20 19.6569 18.8284 20.8284C17.6569 22 15.7712 22 12 22Z";
     pub const VOLUME: &str = "M1.5 11.9998C1.5 12.3222 1.51299 12.6706 1.53479 13.0282C1.60847 14.237 1.64531 14.8414 1.95854 15.4228C2.24473 15.9539 2.7923 16.4692 3.33988 16.7225C3.93921 16.9998 4.62617 16.9998 6.00008 16.9998C6.51215 16.9998 6.76819 16.9998 7.0162 17.0417C7.26138 17.0831 7.50046 17.1548 7.72795 17.2552C7.95806 17.3567 8.17181 17.4977 8.59932 17.7796L8.81825 17.9239C11.3612 19.6006 12.6327 20.4389 13.7001 20.0747C13.9047 20.0049 14.1028 19.9041 14.2797 19.7797C15.2024 19.1313 15.2725 17.6226 15.4127 14.6052C15.4646 13.4879 15.5 12.5317 15.5 11.9998C15.5 11.4679 15.4646 10.5117 15.4127 9.3944C15.2725 6.37699 15.2024 4.86829 14.2797 4.21984C14.1028 4.09551 13.9047 3.9947 13.7001 3.92487C12.6327 3.56063 11.3612 4.39898 8.81825 6.07566L8.59932 6.22002C8.17181 6.50189 7.95806 6.64283 7.72795 6.74438C7.50046 6.84478 7.26138 6.9165 7.0162 6.95791C6.76819 6.99979 6.51215 6.99979 6.00008 6.99979C4.62617 6.99979 3.93921 6.99979 3.33988 7.27707C2.7923 7.53042 2.24473 8.04563 1.95854 8.57679C1.64531 9.15814 1.60847 9.76255 1.53479 10.9714C1.51299 11.329 1.5 11.6774 1.5 11.9998Z|M20 6C20 6 21.5 7.8 21.5 12C21.5 16.2 20 18 20 18M18 9C18 9 18.5 9.9 18.5 12C18.5 14.1 18 15 18 15";
     pub const WINDOW: &str = "M2 12C2 7.28595 2 4.92893 3.46447 3.46447C4.92893 2 7.28595 2 12 2C16.714 2 19.0711 2 20.5355 3.46447C22 4.92893 22 7.28595 22 12C22 16.714 22 19.0711 20.5355 20.5355C19.0711 22 16.714 22 12 22C7.28595 22 4.92893 22 3.46447 20.5355C2 19.0711 2 16.714 2 12ZM12 6H12.0001|M2 9.5H9M9 9.5H22M9 9.5V21.9799M9 6H9.0001M6 6H6.0001";
+    pub const SEARCH: &str = "M18.5 18.5L22 22|M21 11.5C21 16.7467 16.7467 21 11.5 21C6.2533 21 2 16.7467 2 11.5C2 6.2533 6.2533 2 11.5 2C16.7467 2 21 6.2533 21 11.5Z";
+    pub const BACK: &str = "M15 5L9 12L15 19";
 }
 /// The Return key's arrow, on the same 24 by 24 grid.
 const RETURN: &str = "M19 6V13H5M10 8L5 13L10 18";
@@ -65,6 +72,38 @@ fn segments(path: &str) -> Vec<Segment> {
     found
 }
 
+// the measures of the window, in 96ths of an inch, as on the Mac
+/// How far the window curves out into the edge of the screen on each side. Its shadow needs no more room.
+const EAR: f32 = 24.0;
+const RADIUS: f32 = 32.0;
+const COLUMNS: usize = 3;
+const GAP: f32 = 10.0;
+/// Between two groups, and the header of one with the space below it.
+const GROUP: f32 = 22.0;
+const HEADER: f32 = 18.0;
+const BELOW: f32 = 8.0;
+const BIG: f32 = 136.0;
+const SMALL: f32 = 56.0;
+/// Room for the picture and words in place of the cards when there is no device.
+const EMPTY: f32 = 176.0;
+
+/// Where a card is, from the top left of all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Place {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+/// How far the cards are scrolled: as before, or as little further as shows the one given. Its header,
+/// which starts at `top`, comes along if there is room for both.
+fn scrolled(places: &[Place], view: f32, before: f32, card: Option<(Place, f32)>) -> f32 {
+    let shown = card.map_or(before, |(card, top)| before.min(top).max(card.y + card.height - view).min(card.y));
+    let end = places.iter().map(|card| card.y + card.height).fold(0.0, f32::max);
+    shown.min(end - view).max(0.0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Side {
     Output,
@@ -89,6 +128,12 @@ struct Device {
     muted: bool,
 }
 
+/// Whether Windows' form of a device (EndpointFormFactor) is headphones, 3, or a headset, 5. All others,
+/// such as speakers, line out, digital out, a screen, or one it does not know, get the speaker.
+fn is_headphones(form: Option<u32>) -> bool {
+    matches!(form, Some(3 | 5))
+}
+
 impl Device {
     fn icon(&self) -> &'static str {
         match self.side {
@@ -98,8 +143,9 @@ impl Device {
         }
     }
 
-    fn level(&self) -> Option<String> {
-        if self.muted { Some("Muted".into()) } else { self.volume.map(|v| format!("{v}%")) }
+    /// How full the volume bar is, in percent.
+    fn level(&self) -> Option<u8> {
+        if self.muted { Some(0) } else { self.volume }
     }
 
     /// What a screen reader says for the row.
@@ -219,7 +265,32 @@ fn shared_name(names: &[String]) -> Option<&str> {
     given.all(|name| name == first).then_some(first)
 }
 
+/// Where a key moves the highlight: along the cards, or from line to line.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Next,
+    Previous,
+    Down,
+    Up,
+}
+
+/// The cards under one header.
+struct Group {
+    /// The row with the header.
+    heading: usize,
+    /// The rows with the cards, three in a line.
+    lines: Vec<Vec<usize>>,
+    /// Of each card.
+    height: f32,
+}
+
+/// Only outputs are large, and only up to three of them.
+fn card_height(outputs: usize) -> f32 {
+    if outputs <= COLUMNS { BIG } else { SMALL }
+}
+
 enum Row {
+    /// The speakers for an app have one too, but there only screen readers get it.
     Heading(String),
     /// A place in the list's devices.
     Device(usize),
@@ -283,15 +354,94 @@ impl List {
             }
         }
         if rows.is_empty() {
-            rows.push(Row::Message(if self.devices.is_empty() {
-                "No sound device was found.".into()
-            } else if self.apps.is_empty() || self.picking.is_some() {
-                format!("No device matches \u{201c}{}\u{201d}", self.search)
+            rows.push(Row::Message(if self.is_bare() {
+                "Plug in a speaker or headphones".into()
             } else {
-                format!("No device or app matches \u{201c}{}\u{201d}", self.search)
+                format!("Nothing called \u{201c}{}\u{201d}", self.search)
             }));
         }
         self.rows = rows;
+    }
+
+    /// Whether there is nothing to choose, whatever the search.
+    fn is_bare(&self) -> bool {
+        self.devices.is_empty() && self.picking.is_none()
+    }
+
+    fn is_app(&self, row: usize) -> bool {
+        matches!(self.rows.get(row), Some(Row::App(_)))
+    }
+
+    /// Whether the headers are drawn. A single group is known by the name beside the way back.
+    fn has_headers(&self) -> bool {
+        self.picking.is_none()
+    }
+
+    fn groups(&self) -> Vec<Group> {
+        let headings = (0..self.rows.len()).filter(|&row| matches!(self.rows[row], Row::Heading(_)));
+        let group = |heading: usize| {
+            let cards: Vec<usize> = (heading + 1..self.rows.len()).take_while(|&row| self.key(row).is_some()).collect();
+            let output = |row: usize| match self.rows[row] {
+                Row::Device(n) => self.devices[n].side == Side::Output,
+                Row::Default => true,
+                _ => false,
+            };
+            let height = if output(heading + 1) { card_height(cards.len()) } else { SMALL };
+            Group { heading, lines: cards.chunks(COLUMNS).map(<[_]>::to_vec).collect(), height }
+        };
+        headings.map(group).collect()
+    }
+
+    /// Where every row is drawn. A message has all the room there is.
+    fn places(&self, width: f32, view: f32) -> Vec<Place> {
+        let mut places = vec![Place::default(); self.rows.len()];
+        if let [Row::Message(_)] = self.rows[..] {
+            places[0] = Place { width, height: view, ..Default::default() };
+        }
+        let wide = (width - GAP * (COLUMNS - 1) as f32) / COLUMNS as f32;
+        let mut y = 0.0;
+        for group in self.groups() {
+            if self.has_headers() {
+                places[group.heading] = Place { x: 0.0, y, width, height: HEADER };
+                y += HEADER + BELOW;
+            }
+            for line in group.lines {
+                for (column, row) in line.into_iter().enumerate() {
+                    places[row] = Place { x: column as f32 * (wide + GAP), y, width: wide, height: group.height };
+                }
+                y += group.height + GAP;
+            }
+            y += GROUP - GAP;
+        }
+        places
+    }
+
+    /// A card and where its header starts, if it is in the first line under it.
+    fn with_header(&self, places: &[Place], row: usize) -> Option<(Place, f32)> {
+        let card = *places.get(row)?;
+        let group = self.groups().into_iter().find(|group| group.lines[0].contains(&row));
+        Some((card, group.filter(|_| self.has_headers()).map_or(card.y, |group| places[group.heading].y)))
+    }
+
+    /// The room the cards need. It is for every device and that many apps, so the window keeps its size
+    /// while you type, unless fewer but larger cards need more.
+    fn height(&self, apps: usize) -> f32 {
+        if self.is_bare() {
+            return EMPTY;
+        }
+        let count = |side: Side| self.devices.iter().filter(|d| d.side == side).count();
+        let outputs = count(Side::Output) + self.picking.is_some() as usize;
+        let others = if self.picking.is_some() { [0, 0] } else { [count(Side::Input), apps] };
+        let header = if self.has_headers() { HEADER + BELOW } else { 0.0 };
+        let mut all = -GROUP;
+        for (cards, height) in [(outputs, card_height(outputs)), (others[0], SMALL), (others[1], SMALL)] {
+            if cards > 0 {
+                all += GROUP + header + cards.div_ceil(COLUMNS) as f32 * (height + GAP) - GAP;
+            }
+        }
+        // a message takes what there is
+        let shown = if matches!(self.rows[..], [Row::Message(_)]) { Vec::new() } else { self.places(0.0, 0.0) };
+        shown.iter().map(|card| card.y + card.height).fold(all, f32::max)
     }
 
     /// What tells a row apart when the rows change; none for one that cannot be chosen.
@@ -337,16 +487,6 @@ impl List {
         }
     }
 
-    /// What Return does, for the bar.
-    fn action(&self) -> Option<String> {
-        Some(match (self.current()?, self.app()) {
-            (_, Some(app)) => format!("Use for {}", app.name),
-            (Row::App(_), None) => "Choose speaker".into(),
-            (Row::Device(n), None) => format!("Use for {}", self.devices[*n].side.title()),
-            _ => return None,
-        })
-    }
-
     fn find(&self, wanted: impl Fn(usize) -> bool) -> Option<usize> {
         (0..self.rows.len()).find(|&row| self.key(row).is_some() && wanted(row))
     }
@@ -366,14 +506,19 @@ impl List {
         self.chosen = self.find(|_| true);
     }
 
-    /// Moves the highlight one place down or up, past headings and around the ends.
-    fn step(&mut self, down: bool) {
-        let places: Vec<usize> = (0..self.rows.len()).filter(|&row| self.key(row).is_some()).collect();
-        let Some(at) = places.iter().position(|&row| Some(row) == self.chosen) else {
+    /// Moves the highlight, around the ends too. Between lines it stays in its column as far as the line goes.
+    fn step(&mut self, step: Step) {
+        let mut lines: Vec<Vec<usize>> = self.groups().into_iter().flat_map(|group| group.lines).collect();
+        if matches!(step, Step::Next | Step::Previous) {
+            lines = lines.concat().into_iter().map(|row| vec![row]).collect();
+        }
+        let column = |line: &Vec<usize>| line.iter().position(|&row| Some(row) == self.chosen);
+        let Some((at, column)) = lines.iter().enumerate().find_map(|(at, line)| Some((at, column(line)?))) else {
             return;
         };
-        let next = if down { at + 1 } else { at + places.len() - 1 };
-        self.chosen = Some(places[next % places.len()]);
+        let by = if matches!(step, Step::Next | Step::Down) { 1 } else { lines.len() - 1 };
+        let next = &lines[(at + by) % lines.len()];
+        self.chosen = Some(next[column.min(next.len() - 1)]);
     }
 
     /// Takes new devices or apps, keeping the highlight where it was if that is still there.
@@ -435,16 +580,92 @@ mod tests {
         let mut list = list();
         let mut seen = String::new();
         for _ in 0..3 {
-            list.step(true);
+            list.step(Step::Next);
             seen += chosen(&list);
         }
-        list.step(true);
-        list.step(false);
-        list.step(false);
+        list.step(Step::Next);
+        list.step(Step::Previous);
+        list.step(Step::Previous);
         assert_eq!((seen.as_str(), chosen(&list)), ("cab", "a"));
         let mut empty = plain(vec![]);
-        empty.step(true);
+        empty.step(Step::Next);
         assert!(empty.current().is_none());
+    }
+
+    #[test]
+    fn moves_between_lines_in_the_same_column() {
+        let mut list = with_apps();
+        // a and b, then c, then the three apps
+        let mut seen = Vec::new();
+        for step in [Step::Down, Step::Down, Step::Next, Step::Next, Step::Down, Step::Up, Step::Previous, Step::Down, Step::Up] {
+            list.step(step);
+            seen.push(chosen(&list).to_owned());
+        }
+        assert_eq!(seen, ["c", "chrome", "racing game", "spotify", "b", "racing game", "chrome", "a", "chrome"]);
+        list.filter("game".into());
+        list.step(Step::Down);
+        assert_eq!(chosen(&list), "racing game");
+    }
+
+    #[test]
+    fn lays_out_the_groups() {
+        let mut list = with_apps();
+        let places = list.places(320.0, 500.0);
+        let card = |x: f32, y: f32, height: f32| Place { x, y, width: 100.0, height };
+        let header = |y: f32| Place { x: 0.0, y, width: 320.0, height: HEADER };
+        assert_eq!(places[..3], [header(0.), card(0., 26., BIG), card(110., 26., BIG)]);
+        // 22 below the first group, and 8 between a header and its cards
+        assert_eq!(places[3..5], [header(184.), card(0., 210., SMALL)]);
+        assert_eq!(places[5..], [header(288.), card(0., 314., SMALL), card(110., 314., SMALL), card(220., 314., SMALL)]);
+        assert_eq!((list.height(3), list.height(4), list.height(0)), (370.0, 436.0, 370.0));
+
+        // inputs do not make the outputs small, but a fourth output does
+        for id in ["d", "e", "f", "g"] {
+            list.change(|l| l.devices.push(device(id, Side::Input, false)));
+        }
+        assert_eq!((list.places(320.0, 500.0)[1].height, list.height(3)), (BIG, 436.0));
+        for id in ["h", "i"] {
+            list.change(|l| l.devices.push(device(id, Side::Output, false)));
+        }
+        assert_eq!((list.places(320.0, 500.0)[1].height, list.height(0)), (SMALL, 422.0));
+
+        // fewer cards are large again, and must fit
+        list.apps.clear();
+        list.devices.retain(|d| d.side == Side::Output);
+        list.filter(String::new());
+        assert_eq!(list.height(0), 148.0);
+        list.filter("a".into());
+        assert_eq!((list.groups().len(), list.height(0)), (1, 162.0));
+
+        list.filter("nothing".into());
+        assert_eq!(list.places(320.0, 90.0), [Place { width: 320.0, height: 90.0, ..Default::default() }]);
+        // no app, but its choice and the two outputs, without a header
+        let mut list = with_apps();
+        list.pick(Some(0));
+        assert_eq!((list.height(3), list.places(320.0, 500.0)[1].y), (BIG, 0.0));
+        assert_eq!((plain(vec![]).height(0), plain(vec![]).label(0).as_str()), (EMPTY, "Plug in a speaker or headphones"));
+    }
+
+    #[test]
+    fn scrolls_no_further_than_needed() {
+        let list = with_apps();
+        let places = list.places(320.0, 100.0);
+        // the cards are 370 high, and on a small screen the view may be lower
+        let to = |view: f32, before: f32, row: usize| scrolled(&places, view, before, list.with_header(&places, row));
+        // the first line of a group brings its header along
+        assert_eq!((to(200.0, 300.0, 1), to(200.0, 0.0, 1), to(200.0, 0.0, 4)), (0.0, 0.0, 66.0));
+        assert_eq!((to(200.0, 0.0, 6), to(200.0, 170.0, 4)), (170.0, 170.0));
+        // unless there is no room for both; then the card counts
+        assert_eq!((to(60.0, 0.0, 6), to(60.0, 370.0, 4)), (310.0, 206.0));
+        assert_eq!(to(30.0, 0.0, 4), 210.0);
+        // the wheel stops at both ends
+        assert_eq!((scrolled(&places, 200.0, 900.0, None), scrolled(&places, 200.0, -5.0, None)), (170.0, 0.0));
+        assert_eq!(scrolled(&places, 500.0, 40.0, None), 0.0);
+        // no header to bring along in a second line
+        let mut list = with_apps();
+        list.change(|l| l.apps.push(app("Zoom", None)));
+        let places = list.places(320.0, 100.0);
+        assert_eq!(list.with_header(&places, 9), Some((places[9], places[9].y)));
     }
 
     #[test]
@@ -461,7 +682,7 @@ mod tests {
     #[test]
     fn keeps_the_highlight_when_devices_change() {
         let mut list = list();
-        list.step(true);
+        list.step(Step::Next);
         list.change(|l| l.devices = vec![device("a", Side::Output, true), device("c", Side::Input, true)]);
         assert_eq!(chosen(&list), "c");
         list.change(|l| l.devices = vec![device("a", Side::Output, true)]);
@@ -474,22 +695,21 @@ mod tests {
     fn apps_come_last_and_change_nothing_before_them() {
         let mut list = with_apps();
         assert_eq!((list.rows.len(), chosen(&list)), (9, "b"));
-        assert_eq!(list.action().as_deref(), Some("Use for Output"));
-        list.step(true);
-        list.step(true);
-        assert_eq!((chosen(&list), list.action().as_deref()), ("chrome", Some("Choose speaker")));
+        list.step(Step::Next);
+        list.step(Step::Next);
+        assert_eq!(chosen(&list), "chrome");
         let labels: Vec<String> = (6..9).map(|row| list.label(row)).collect();
         assert_eq!(labels, ["Chrome, App, set to Default", "Racing Game, App, set to Studio b", "Spotify, App, set to Not connected"]);
         list.filter("app game".into());
         assert_eq!((list.rows.len(), chosen(&list)), (2, "racing game"));
         list.filter("nothing".into());
-        assert!(list.label(0).starts_with("No device or app matches"));
+        assert_eq!(list.label(0), "Nothing called \u{201c}nothing\u{201d}");
     }
 
     #[test]
     fn apps_that_come_later_move_nothing() {
         let mut list = list();
-        list.step(true);
+        list.step(Step::Next);
         let before = list.chosen;
         list.change(|l| l.apps = with_apps().apps);
         assert_eq!((list.chosen, chosen(&list), list.rows.len()), (before, "c", 9));
@@ -538,7 +758,7 @@ mod tests {
         list.pick(Some(1));
         let labels: Vec<String> = (0..list.rows.len()).map(|row| list.label(row)).collect();
         assert_eq!(labels, ["Racing Game", "Default", "Studio a, Output, volume 40%", "Studio b, Output, in use, volume 40%"]);
-        assert_eq!((chosen(&list), list.action().as_deref()), ("", Some("Use for Racing Game")));
+        assert_eq!(chosen(&list), "");
         list.filter("default".into());
         assert_eq!((list.rows.len(), chosen(&list)), (2, ""));
         list.pick(None);
@@ -571,6 +791,17 @@ mod tests {
     }
 
     #[test]
+    fn icons_say_what_a_device_is() {
+        let icon = |side, form| Device { headphones: is_headphones(form), ..device("a", side, false) }.icon();
+        // in Windows' order: network, speakers, line, headphones, microphone, headset, handset, digital, SPDIF, screen, unknown
+        for form in (0..=11).map(Some).chain([None]) {
+            let right = if matches!(form, Some(3 | 5)) { solar::HEADPHONES } else { solar::SPEAKER };
+            assert_eq!(icon(Side::Output, form), right, "{form:?}");
+            assert_eq!(icon(Side::Input, form), solar::MICROPHONE, "{form:?}");
+        }
+    }
+
+    #[test]
     fn labels_say_what_the_row_shows() {
         let mut device = device("a", Side::Output, true);
         assert_eq!(device.label(true), "Studio a, Output, in use, volume 40%");
@@ -586,7 +817,8 @@ mod tests {
             [Move(1., 2.), Line(3., 2.), Line(3., 4.), Line(5., 6.), Curve([1., 2., 3., 4., 5., 6.]), Close]
         );
         assert_eq!(segments("M1 2Q3"), [Move(1., 2.)]);
-        for icon in [solar::HEADPHONES, solar::MICROPHONE, solar::SPEAKER, solar::VOLUME, solar::WINDOW, RETURN] {
+        for icon in [solar::HEADPHONES, solar::MICROPHONE, solar::SPEAKER, solar::VOLUME, solar::WINDOW, solar::SEARCH, solar::BACK, RETURN]
+        {
             for line in icon.split('|') {
                 let found = segments(line);
                 assert_eq!(found.len(), line.chars().filter(|c| c.is_alphabetic()).count());

@@ -1,7 +1,10 @@
-//! The tray icon, the hotkey and the window. Laid out like Sources/Picker.swift on the Mac.
+//! The tray icon, the hotkey, and what the window has in common in both designs: the native controls, the
+//! keys and clicks, and the brush. How it looks and where it stands is in cards.rs and classic.rs.
+use crate::cards::{self, Cards, SHELL_CLASS, shell_proc};
+use crate::classic::{self, Classic};
 use crate::sound::{self, Sound};
 use crate::update::{self, Version};
-use crate::{Icon, List, RETURN, Row, Segment, Side, segments, solar};
+use crate::{Icon, List, Row, Segment, Step, segments, solar};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
@@ -15,16 +18,6 @@ use windows::Win32::{
     UI::{Accessibility::*, Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 use windows::core::{BSTR, GUID, HSTRING, Owned, PCWSTR, Result, w};
-
-// all in 96ths of an inch, as on the Mac
-const WIDTH: f32 = 640.0;
-const SEARCH: f32 = 56.0;
-const ROW: f32 = 40.0;
-const HEADING: f32 = 30.0;
-const EDGE: f32 = 8.0;
-const BAR: f32 = 40.0;
-/// An app's own icon. At twice the size that is 48, which most icons have.
-const ICON: f32 = 24.0;
 
 const TRAY_CLASS: PCWSTR = w!("AudioSwitchTray");
 const PICKER_CLASS: PCWSTR = w!("AudioSwitchPicker");
@@ -55,6 +48,8 @@ struct App {
     apps: Cell<usize>,
     /// From the choice in the menu until its answer is shown.
     checking: Cell<bool>,
+    /// Started with --classic, which shows that design without storing it. The tests use it.
+    classic: Cell<bool>,
     /// A menu or a message that an answer has to wait for is open.
     busy: Cell<bool>,
 }
@@ -72,7 +67,7 @@ thread_local! {
 }
 
 // a copy, so the window can be closed while one of its own messages is handled
-fn picker() -> Option<Rc<Picker>> {
+pub fn picker() -> Option<Rc<Picker>> {
     PICKER.with_borrow(Clone::clone)
 }
 
@@ -120,7 +115,9 @@ fn start() -> Result<&'static App> {
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
         let cursor = LoadCursorW(None, IDC_ARROW)?;
-        for (name, proc) in [(TRAY_CLASS, tray_proc as unsafe extern "system" fn(_, _, _, _) -> _), (PICKER_CLASS, picker_proc)] {
+        let classes: [(_, unsafe extern "system" fn(_, _, _, _) -> _); 3] =
+            [(TRAY_CLASS, tray_proc), (SHELL_CLASS, shell_proc), (PICKER_CLASS, picker_proc)];
+        for (name, proc) in classes {
             RegisterClassW(&WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: instance,
@@ -144,6 +141,7 @@ fn start() -> Result<&'static App> {
             reading_icons: Cell::new(false),
             apps: Cell::new(0),
             checking: Cell::new(false),
+            classic: Cell::new(std::env::args_os().any(|a| a == "--classic")),
             busy: Cell::new(false),
         }));
         APP.set(Some(app));
@@ -202,7 +200,7 @@ impl App {
         if apps.is_empty() || self.reading_icons.replace(true) {
             return;
         }
-        let side = pixels(ICON, picker.dpi) as usize;
+        let side = pixels(picker.look.icon_size(), picker.dpi) as usize;
         let read = move |closed: &AtomicBool| {
             let open = apps.iter().take_while(|_| !closed.load(Ordering::Relaxed));
             open.filter_map(|app| Some((app.key.clone(), sound::icon(app, side)?))).collect()
@@ -232,6 +230,10 @@ impl App {
             let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
         };
         std::thread::Builder::new().spawn(run).is_ok()
+    }
+
+    fn is_classic(&self) -> bool {
+        self.classic.get() || is_classic()
     }
 
     fn check_for_updates(&self) {
@@ -292,6 +294,14 @@ impl App {
                 (MF_STRING, w!("Check for Updates\u{2026}"))
             };
             let _ = AppendMenuW(menu, state, 4, check_text);
+            if let Ok(designs) = CreatePopupMenu() {
+                let classic = self.is_classic();
+                for (item, is_on, name) in [(5, !classic, w!("New")), (6, classic, w!("Classic"))] {
+                    let _ = AppendMenuW(designs, if is_on { MF_CHECKED } else { MF_STRING }, item, name);
+                }
+                // it goes away with the menu
+                let _ = AppendMenuW(menu, MF_POPUP, designs.0 as usize, w!("Design"));
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit"));
             // without the first the menu stays open after a click elsewhere
@@ -305,6 +315,9 @@ impl App {
                 }
                 3 => drop(DestroyWindow(self.window)),
                 4 => self.check_for_updates(),
+                5 | 6 if set_classic(picked == 6).is_err() => say("Windows did not let Audio Switch save the design."),
+                // for the next time the window opens
+                5 | 6 => self.classic.set(false),
                 _ => {}
             }
         }
@@ -351,6 +364,41 @@ fn set_start_with_windows(on: bool) -> Result<()> {
             ERROR_FILE_NOT_FOUND => Ok(()),
             result => result.ok(),
         }
+    }
+}
+
+/// Our own key. It is there only while the older design is chosen, so there is nothing to clean up otherwise.
+const OWN: PCWSTR = w!("Software\\Audio Switch");
+const DESIGN: PCWSTR = w!("Design");
+const CLASSIC: PCWSTR = w!("Classic");
+
+/// Anything else means the new design.
+fn is_classic() -> bool {
+    let mut text = [0u16; 16];
+    let mut size = size_of_val(&text) as u32;
+    let read = unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN, DESIGN, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as _), Some(&mut size)) };
+    read.is_ok() && text.starts_with(unsafe { CLASSIC.as_wide() }) && text[unsafe { CLASSIC.as_wide() }.len()] == 0
+}
+
+fn set_classic(on: bool) -> Result<()> {
+    unsafe {
+        if !on {
+            return match RegDeleteKeyW(HKEY_CURRENT_USER, OWN) {
+                ERROR_FILE_NOT_FOUND => Ok(()),
+                result => result.ok(),
+            };
+        }
+        let size = (CLASSIC.as_wide().len() as u32 + 1) * 2;
+        RegSetKeyValueW(HKEY_CURRENT_USER, OWN, DESIGN, REG_SZ.0, Some(CLASSIC.0 as _), size).ok()
+    }
+}
+
+/// Windows' own animations are off, or every frame would have to go over a network.
+pub fn motion_is_off() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut windows::core::BOOL as _), Default::default());
+        !on.as_bool() || GetSystemMetrics(SM_REMOTESESSION) != 0
     }
 }
 
@@ -440,35 +488,75 @@ fn open(app: &App) {
     }
 }
 
+/// What a click in the window, but not on a row, is for.
+pub enum Press {
+    Back,
+    Confirm,
+}
+
+/// What a design decides. Everything else is the same in both.
+pub trait Look {
+    /// More styles for the window and for the list in it.
+    fn style(&self) -> (WINDOW_EX_STYLE, WINDOW_STYLE);
+    /// Of the search field.
+    fn font_size(&self) -> f32;
+    /// Of an app's own icon.
+    fn icon_size(&self) -> f32;
+    /// A window behind the one with the controls.
+    fn shell(&self) -> Option<HWND> {
+        None
+    }
+    /// Whether the rows can be seen yet, or are still fading in.
+    fn is_seen(&self) -> bool {
+        true
+    }
+    fn created(&self, _: &Picker) {}
+    /// Gives the windows the size and place for the rows, and says whether that moves the rows on the screen.
+    fn arrange(&self, picker: &Picker) -> bool;
+    fn opened(&self, _: &Picker) {}
+    fn closed(&self) {}
+    fn frame(&self, _: &Picker) {}
+    /// Marks the chosen row: at once or by sliding there, and scrolling to it or not.
+    fn show_chosen(&self, picker: &Picker, slide: bool, scroll: bool);
+    /// What an arrow key does. None leaves it to the search field.
+    fn step(&self, key: VIRTUAL_KEY) -> Option<Step>;
+    /// What the empty search field says.
+    fn hint(&self, picker: &Picker) -> (String, HFONT);
+    fn press(&self, picker: &Picker, l: LPARAM) -> Option<Press>;
+    /// The answer to a message of the window or one of its controls, if the design has its own.
+    fn message(&self, picker: &Picker, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT>;
+}
+
 /// The window and all it needs, dropped when it closes.
-struct Picker {
-    window: HWND,
-    edit: HWND,
-    rows: HWND,
+pub struct Picker {
+    pub window: HWND,
+    pub edit: HWND,
+    pub rows: HWND,
     /// Holds the names of the two controls.
     names: Option<IAccPropServices>,
     sound: RefCell<Sound>,
-    list: RefCell<List>,
-    paint: Paint,
-    back: Owned<HBRUSH>,
-    font: Owned<HFONT>,
-    dpi: u32,
-    /// The most the window can be high.
-    limit: i32,
-    hotkey: bool,
-    /// Windows 10 gives the window no edge of its own.
-    edged: bool,
+    pub list: RefCell<List>,
+    pub look: Box<dyn Look>,
+    pub paint: Paint,
+    pub back: Owned<HBRUSH>,
+    pub font: Owned<HFONT>,
+    pub dpi: u32,
+    /// The part of the screen without the taskbar.
+    pub area: RECT,
+    /// How many apps there is room for: as many as last time, until this time's are known.
+    pub room: Cell<usize>,
     // the pointer may already rest where the window opens; only a moved one picks a row
     pointer: Cell<POINT>,
-    pressed: Cell<bool>,
+    /// The control the mouse button went down on. A click has to end where it began.
+    pressed: Cell<Option<HWND>>,
     /// An input method shows its text over the empty search field.
     composing: Cell<bool>,
-    action_left: Cell<f32>,
-    /// What went wrong, shown in the bar until the next move.
-    problem: RefCell<Option<String>>,
-    /// When the view last changed, and when the apps came in.
+    /// What went wrong, shown under the rows until the next move.
+    pub problem: RefCell<Option<String>>,
+    /// When the view last changed, when the rows last moved by themselves, and when the apps came in.
     turned: Cell<Option<Instant>>,
     grown: Cell<Option<Instant>>,
+    came: Cell<Option<Instant>>,
     /// Tells the threads that read for this window to stop.
     closed: Arc<AtomicBool>,
 }
@@ -485,85 +573,70 @@ impl Picker {
             GetMonitorInfoW(monitor, &mut info).ok()?;
             let (mut dpi, mut same) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same)?;
-            let px = |v: f32| pixels(v, dpi);
             let area = info.rcWork;
-            let limit = px(560.0).min((area.bottom - area.top) * 8 / 10);
-            // room for as many apps as last time, so the window seldom has to grow
-            let height = window_height(&list, app.apps.get(), dpi).min(limit);
-            let width = px(WIDTH).min(area.right - area.left);
-            let (x, y) = ((area.left + area.right - width) / 2, area.top + (area.bottom - area.top) / 5);
-
             let dark = !is_light(w!("AppsUseLightTheme"));
-            let paint = Paint::new(dpi as f32, dark, D2D1_ALPHA_MODE_IGNORE)?;
+            // everything that can fail comes before the design, which may bring a window of its own
+            let instance = instance()?;
+            let colours = if app.is_classic() { classic::colours(dark) } else { cards::colours(dark) };
+            let paint = Paint::new(dpi as f32, colours, D2D1_ALPHA_MODE_IGNORE)?;
+            let look: Box<dyn Look> = if app.is_classic() {
+                Box::new(Classic::new(&paint, app.hotkey)?)
+            } else {
+                Box::new(Cards::new(app.window, &paint, &area, dpi)?)
+            };
             let back = Owned::new(CreateSolidBrush(gdi(paint.back())));
-            let font = Owned::new(CreateFontW(
-                -px(17.0),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            ));
 
-            let instance = GetModuleHandleW(None)?.into();
-            let window = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                PICKER_CLASS,
-                w!("Audio Switch"),
-                WS_POPUP | WS_CLIPCHILDREN,
-                x,
-                y,
-                width,
-                height,
-                Some(app.window),
-                None,
-                Some(instance),
-                None,
-            )?;
-            let child = |id: usize, class: PCWSTR, text: PCWSTR, style: i32, x: i32, y: i32, width: i32, height: i32| {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    class,
-                    text,
-                    WS_CHILD | WINDOW_STYLE(style as u32),
-                    x,
-                    y,
-                    width,
-                    height,
-                    Some(window),
-                    Some(HMENU(id as _)),
+            let (extra, list_style) = look.style();
+            let children = || -> Result<(HWND, HWND, HWND)> {
+                // on the right screen from the start; its size comes with the rows
+                let window = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | extra,
+                    PICKER_CLASS,
+                    w!("Audio Switch"),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    area.left,
+                    area.top,
+                    1,
+                    1,
+                    Some(app.window),
+                    None,
                     Some(instance),
                     None,
-                )
+                )?;
+                let child = |id: usize, class: PCWSTR, style: WINDOW_STYLE| {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        class,
+                        None,
+                        WS_CHILD | WS_VISIBLE | style,
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(window),
+                        Some(HMENU(id as _)),
+                        Some(instance),
+                        None,
+                    )
+                    .inspect_err(|_| {
+                        let _ = DestroyWindow(window);
+                    })
+                };
+                let edit = child(EDIT, w!("EDIT"), WINDOW_STYLE(ES_AUTOHSCROLL as u32))?;
+                let style = LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT;
+                let rows = child(LIST, w!("LISTBOX"), list_style | WINDOW_STYLE(style as u32))?;
+                Ok((window, edit, rows))
             };
-            let visible = WS_VISIBLE.0 as i32;
-            let (top, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
-            let children = || -> Result<(HWND, HWND)> {
-                let edit =
-                    child(EDIT, w!("EDIT"), PCWSTR::null(), visible | ES_AUTOHSCROLL, px(18.0), px(16.0), width - 2 * px(18.0), px(24.0))?;
-                let style = visible | WS_VSCROLL.0 as i32 | LBS_OWNERDRAWVARIABLE | LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT;
-                let rows = child(LIST, w!("LISTBOX"), PCWSTR::null(), style, edge, top, width - 2 * edge, height - top - edge - px(BAR))?;
-                Ok((edit, rows))
-            };
-            let (edit, rows) = match children() {
-                Ok(children) => children,
-                Err(error) => {
-                    let _ = DestroyWindow(window);
-                    return Err(error);
+            let (window, edit, rows) = children().inspect_err(|_| {
+                if let Some(shell) = look.shell() {
+                    let _ = DestroyWindow(shell);
                 }
+            })?;
+            let set = |attribute, value: u32| {
+                let _ = DwmSetWindowAttribute(window, attribute, &value as *const u32 as _, 4);
             };
-            let set = |attribute, value: u32| DwmSetWindowAttribute(window, attribute, &value as *const u32 as _, 4);
-            let _ = set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-            let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
-            let edged = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32).is_err();
+            set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+            let font = font(look.font_size(), 400, dpi);
 
             let picker = Rc::new(Picker {
                 window,
@@ -573,42 +646,41 @@ impl Picker {
                 names: CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER).ok(),
                 sound: RefCell::new(sound),
                 list: RefCell::new(list),
+                look,
                 paint,
                 back,
                 font,
                 dpi,
-                limit,
-                hotkey: app.hotkey,
-                edged,
+                area,
+                room: Cell::new(app.apps.get()),
                 pointer: Cell::new(pointer),
-                pressed: Cell::new(false),
+                pressed: Cell::new(None),
                 composing: Cell::new(false),
-                action_left: Cell::new(f32::MAX),
                 problem: RefCell::new(None),
                 turned: Cell::new(None),
                 grown: Cell::new(None),
+                came: Cell::new(None),
                 closed: Arc::default(),
             });
             PICKER.set(Some(picker.clone()));
 
+            let _ = SetWindowSubclass(edit, Some(child_proc), EDIT, 0);
+            let _ = SetWindowSubclass(rows, Some(child_proc), LIST, 0);
+            picker.look.created(&picker);
             picker.name_controls();
+            picker.fill();
             send(edit, WM_SETFONT, picker.font.0 as usize, 0);
             send(edit, EM_SETLIMITTEXT, 200, 0);
             // so typed text and the hint start at the same place
             send(edit, EM_SETMARGINS, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
-            if dark {
-                let _ = SetWindowTheme(rows, w!("DarkMode_Explorer"), None);
-            }
-            let _ = SetWindowSubclass(edit, Some(child_proc), EDIT, 0);
-            let _ = SetWindowSubclass(rows, Some(child_proc), LIST, 0);
-            picker.fill();
             SetTimer(Some(window), 1, 250, None);
 
             // drawn while still hidden, so it never flashes empty
-            let _ = set(DWMWA_CLOAK, 1);
+            set(DWMWA_CLOAK, 1);
             let _ = ShowWindow(window, SW_SHOWNA);
-            let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-            let _ = set(DWMWA_CLOAK, 0);
+            picker.redraw_all();
+            picker.look.opened(&picker);
+            set(DWMWA_CLOAK, 0);
             let _ = SetForegroundWindow(window);
             picker.announce();
             // once for each window: an app started later takes the focus, which closes this one
@@ -634,27 +706,19 @@ impl Picker {
         }
     }
 
-    /// Adds the apps below the devices. The window grows downwards, so only its bar moves.
+    /// Adds the apps below the devices.
     fn show_apps(&self, apps: Vec<crate::App>) {
         let chosen = self.list.borrow().chosen;
         let top = send(self.rows, LB_GETTOPINDEX, 0, 0);
+        self.room.set(apps.len());
         self.list.borrow_mut().change(|list| list.apps = apps);
-        let height = {
-            let list = self.list.borrow();
-            window_height(&list, list.apps.len(), self.dpi).min(self.limit)
-        };
-        let mut client = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.window, &mut client);
-            let edge = pixels(EDGE, self.dpi);
-            let rows = height - pixels(SEARCH + 1.0 + EDGE, self.dpi) - edge - pixels(BAR, self.dpi);
-            for (window, width, height) in [(self.window, client.right, height), (self.rows, client.right - 2 * edge, rows)] {
-                let _ = SetWindowPos(window, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
-        self.grown.set(Some(Instant::now()));
-        self.fill();
+        let moved = self.fill();
         send(self.rows, LB_SETTOPINDEX, top as usize, 0);
+        let now = Some(Instant::now());
+        self.came.set(now);
+        if moved {
+            self.grown.set(now);
+        }
         if self.list.borrow().chosen != chosen {
             self.announce();
         }
@@ -671,38 +735,43 @@ impl Picker {
     }
 
     /// Whether a click may have been meant for what was there a moment ago, such as the second
-    /// half of a double click. What the apps moved are only they themselves and the bar.
-    fn too_soon(&self, moved: bool) -> bool {
+    /// half of a double click, or for the program below while the rows cannot be seen yet. An app's
+    /// row may itself be what is new there.
+    fn too_soon(&self, on_app: bool) -> bool {
         let limit = unsafe { GetDoubleClickTime() } as u128;
         let recent = |when: &Cell<Option<Instant>>| when.get().is_some_and(|when| when.elapsed().as_millis() < limit);
-        recent(&self.turned) || moved && recent(&self.grown)
+        !self.look.is_seen() || recent(&self.turned) || recent(&self.grown) || on_app && recent(&self.came)
     }
 
-    /// Puts every row into the native list.
-    fn fill(&self) {
+    /// Puts every row into the native list, and says whether the rows moved for that.
+    fn fill(&self) -> bool {
+        let moved = self.look.arrange(self);
         send(self.rows, WM_SETREDRAW, 0, 0);
         send(self.rows, LB_RESETCONTENT, 0, 0);
         let count = self.list.borrow().rows.len();
         for row in 0..count {
             send(self.rows, LB_ADDSTRING, 0, self.label(row).as_ptr() as isize);
         }
-        self.show_chosen();
+        self.show_chosen(false, true);
         send(self.rows, WM_SETREDRAW, 1, 0);
         let _ = unsafe { InvalidateRect(Some(self.rows), None, true) };
+        if moved {
+            // at once, because what was drawn before is now in the wrong place
+            self.redraw_all();
+        }
+        moved
+    }
+
+    fn redraw_all(&self) {
+        let _ = unsafe { RedrawWindow(Some(self.window), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW) };
     }
 
     fn label(&self, row: usize) -> HSTRING {
         self.list.borrow().label(row).into()
     }
 
-    fn show_chosen(&self) {
-        // the highest number takes the highlight away
-        let chosen = self.list.borrow().chosen.unwrap_or(usize::MAX);
-        send(self.rows, LB_SETCURSEL, chosen, 0);
-        // the first one brings its heading along
-        if chosen == 1 {
-            send(self.rows, LB_SETTOPINDEX, 0, 0);
-        }
+    fn show_chosen(&self, slide: bool, scroll: bool) {
+        self.look.show_chosen(self, slide, scroll);
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
@@ -757,17 +826,19 @@ impl Picker {
             if self.composing.get() || GetWindowTextLengthW(self.edit) > 0 {
                 return;
             }
-            let speakers = self.list.borrow().picking.is_some();
-            let hint = if speakers { w!("Search speakers\u{2026}") } else { w!("Search sound devices\u{2026}") };
+            let (hint, font) = self.look.hint(self);
+            // the name of an app is no mere hint
+            let with = if font == *self.font { self.paint.soft() } else { self.paint.front() };
+            let mut hint: Vec<u16> = hint.encode_utf16().collect();
             let mut place = RECT::default();
             send(self.edit, EM_GETRECT, 0, &mut place as *mut RECT as isize);
             // the caret inverts what is under it, so it must be away while that changes
             let hidden = HideCaret(Some(self.edit)).is_ok();
             let dc = GetDC(Some(self.edit));
-            let old = SelectObject(dc, (*self.font).into());
-            SetTextColor(dc, gdi(self.paint.soft()));
+            let old = SelectObject(dc, font.into());
+            SetTextColor(dc, gdi(with));
             SetBkColor(dc, gdi(self.paint.back()));
-            let _ = TextOutW(dc, place.left, place.top, hint.as_wide());
+            DrawTextW(dc, &mut hint, &mut place, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(dc, old);
             ReleaseDC(Some(self.edit), dc);
             if hidden {
@@ -791,6 +862,7 @@ impl Picker {
             };
             let before = chosen();
             self.list.borrow_mut().change(|list| list.devices = new);
+            self.grown.set(Some(Instant::now()));
             self.fill();
             if chosen() != before {
                 self.announce();
@@ -821,22 +893,23 @@ impl Picker {
         let _ = unsafe { InvalidateRect(Some(self.rows), Some(&place), false) };
     }
 
-    fn place(&self, row: usize) -> RECT {
+    pub fn place(&self, row: usize) -> RECT {
         let mut place = RECT::default();
         send(self.rows, LB_GETITEMRECT, row, &mut place as *mut RECT as isize);
         place
     }
 
-    /// The device under a point in the list. Windows itself would answer with the nearest row.
+    /// The row under a point in the list. Windows itself would answer with the nearest one.
     fn row_at(&self, l: LPARAM) -> Option<usize> {
-        let point = POINT { x: l.0 as i16 as i32, y: (l.0 >> 16) as i16 as i32 };
+        let (x, y) = point(l);
         let row = send(self.rows, LB_ITEMFROMPOINT, 0, l.0) as usize & 0xffff;
         self.list.borrow().key(row)?;
-        unsafe { PtInRect(&self.place(row), point).as_bool() }.then_some(row)
+        unsafe { PtInRect(&self.place(row), POINT { x, y }).as_bool() }.then_some(row)
     }
 
-    fn is_app(&self, row: usize) -> bool {
-        matches!(self.list.borrow().rows.get(row), Some(Row::App(_)))
+    /// Whether a click soon after a change counts, and what it is for if it is not on a row.
+    fn press_at(&self, l: LPARAM) -> Option<Press> {
+        self.look.press(self, l).filter(|press| !self.too_soon(matches!(press, Press::Confirm)))
     }
 
     fn hover(&self, l: LPARAM) {
@@ -850,14 +923,15 @@ impl Picker {
         let before = self.list.borrow_mut().chosen.replace(row);
         if before != Some(row) {
             self.problem.take();
-            self.show_chosen();
+            // what is under the pointer stays there
+            self.show_chosen(true, false);
         }
     }
 
-    fn step(&self, down: bool) {
+    fn step(&self, step: Step) {
         self.problem.take();
-        self.list.borrow_mut().step(down);
-        self.show_chosen();
+        self.list.borrow_mut().step(step);
+        self.show_chosen(true, true);
         self.announce();
     }
 
@@ -866,10 +940,13 @@ impl Picker {
     fn key(&self, key: u16, l: LPARAM) -> bool {
         // bit 30 marks a key that is held down
         let held = l.0 & 1 << 30 != 0;
-        match VIRTUAL_KEY(key) {
-            VK_DOWN => self.step(true),
-            VK_UP => self.step(false),
-            VK_TAB => self.step(unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0),
+        let key = VIRTUAL_KEY(key);
+        match key {
+            VK_LEFT | VK_RIGHT | VK_DOWN | VK_UP => match self.look.step(key) {
+                Some(step) => self.step(step),
+                None => return false,
+            },
+            VK_TAB => self.step(if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { Step::Previous } else { Step::Next }),
             VK_RETURN if !held => self.confirm(),
             VK_RETURN => {}
             VK_ESCAPE | VK_BACK if self.list.borrow().search.is_empty() && self.list.borrow().picking.is_some() => {
@@ -941,120 +1018,46 @@ impl Picker {
         let chosen = self.list.borrow().chosen.unwrap_or(0);
         self.speak(&format!("{view}{}", self.label(chosen)));
     }
-
-    fn draw_row(&self, item: &DRAWITEMSTRUCT) {
-        let list = self.list.borrow();
-        let Some(row) = list.rows.get(item.itemID as usize) else { return };
-        let paint = &self.paint;
-        let width = (item.rcItem.right - item.rcItem.left) as f32 * 96.0 / self.dpi as f32;
-        paint.draw(item.hDC, &item.rcItem, || {
-            let (icon, name) = match row {
-                Row::Heading(text) => {
-                    paint.text(text, &paint.bold, paint.soft(), 10.0, 0.0, width - 20.0, HEADING, false);
-                    return;
-                }
-                Row::Message(text) => {
-                    paint.text(text, &paint.detail, paint.soft(), 10.0, 0.0, width - 20.0, ROW, false);
-                    return;
-                }
-                Row::Device(n) => (list.devices[*n].icon(), list.devices[*n].name.as_str()),
-                Row::App(n) => (solar::WINDOW, list.apps[*n].name.as_str()),
-                Row::Default => (solar::SPEAKER, "Default"),
-            };
-            if list.chosen == Some(item.itemID as usize) {
-                paint.fill(0.0, 0.0, width, ROW, 8.0, paint.veil(0.07, 0.1));
-            }
-            let own = if let Row::App(n) = row { list.apps[*n].icon.as_ref() } else { None };
-            if !own.is_some_and(|own| paint.picture(own, 23.0, 20.0)) {
-                paint.fill(10.0, 7.0, 26.0, 26.0, 7.0, paint.veil(0.06, 0.08));
-                paint.icon(icon, 15.5, 12.5, 15.0, paint.front());
-            }
-            let mut right = width - 10.0;
-            if let Row::Device(n) = row
-                && let Some(level) = list.devices[*n].level()
-            {
-                let text = paint.text(&level, &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true);
-                paint.icon(solar::VOLUME, right - text - 20.0, 12.5, 15.0, paint.soft());
-                // one width, so the numbers line up from row to row
-                right -= 60.0 + 12.0;
-            }
-            if list.in_use(item.itemID as usize) {
-                right -= paint.text("In use", &paint.detail, paint.soft(), right - 60.0, 0.0, 60.0, ROW, true) + 12.0;
-            }
-            if let Row::App(n) = row {
-                let room = width * 0.4;
-                right -= paint.text(list.speaker(&list.apps[*n]), &paint.detail, paint.soft(), right - room, 0.0, room, ROW, true) + 12.0;
-            }
-            paint.text(name, &paint.name, paint.front(), 46.0, 0.0, right - 46.0, ROW, false);
-        });
-    }
-
-    /// Everything around the two native controls.
-    fn draw(&self) {
-        unsafe {
-            let mut update = PAINTSTRUCT::default();
-            let dc = BeginPaint(self.window, &mut update);
-            let mut client = RECT::default();
-            let _ = GetClientRect(self.window, &mut client);
-            let [width, height] = [client.right, client.bottom].map(|v| v as f32 * 96.0 / self.dpi as f32);
-            let paint = &self.paint;
-            paint.draw(dc, &client, || {
-                let line = paint.veil(0.1, 0.1);
-                let top = height - BAR;
-                paint.fill(0.0, SEARCH, width, 1.0, 0.0, line);
-                paint.fill(0.0, top, width, BAR, 0.0, paint.veil(0.06, 0.08));
-                paint.fill(0.0, top, width, 1.0, 0.0, line);
-                paint.icon(solar::SPEAKER, 18.0, top + 12.5, 15.0, paint.soft());
-                let mut left = width;
-                if let Some(action) = self.list.borrow().action() {
-                    let key = width - 32.0;
-                    paint.fill(key, top + 10.0, 22.0, 20.0, 5.0, paint.veil(0.06, 0.08));
-                    paint.icon(RETURN, key + 5.0, top + 14.0, 12.0, paint.front());
-                    let text = paint.text(&action, &paint.bold, paint.front(), key - 248.0, top, 240.0, BAR, true);
-                    left = key - 8.0 - text;
-                }
-                self.action_left.set(left);
-                let problem = self.problem.borrow();
-                let (hint, with) = match &*problem {
-                    Some(problem) => (problem.as_str(), paint.front()),
-                    None if self.list.borrow().picking.is_some() => (STAYS, paint.soft()),
-                    None if self.hotkey => ("Ctrl + Alt + O opens this", paint.soft()),
-                    None => ("Sound", paint.soft()),
-                };
-                paint.text(hint, &paint.small, with, 41.0, top, left - 41.0 - 16.0, BAR, false);
-                if self.edged {
-                    paint.fill(0.0, 0.0, width, 1.0, 0.0, line);
-                    paint.fill(0.0, height - 1.0, width, 1.0, 0.0, line);
-                    paint.fill(0.0, 0.0, 1.0, height, 0.0, line);
-                    paint.fill(width - 1.0, 0.0, 1.0, height, 0.0, line);
-                }
-            });
-            let _ = EndPaint(self.window, &update);
-        }
-    }
 }
 
 /// Windows moves some sound at once and leaves the rest to the app, and does not say which.
-const STAYS: &str = "If the sound stays put, restart the app.";
+pub const STAYS: &str = "If the sound stays put, restart the app.";
 
-fn pixels(length: f32, dpi: u32) -> i32 {
+pub fn pixels(length: f32, dpi: u32) -> i32 {
     (length * dpi as f32 / 96.0).round() as i32
 }
 
-/// For every device and that many apps, so the window keeps its size while you type.
-fn window_height(list: &List, apps: usize, dpi: u32) -> i32 {
-    let sides = [Side::Output, Side::Input].iter().filter(|&&side| list.devices.iter().any(|d| d.side == side)).count();
-    let headings = sides + (apps > 0) as usize;
-    let rows = (list.devices.len() + apps).max(1);
-    let around = pixels(SEARCH + 1.0 + EDGE, dpi) + pixels(EDGE, dpi) + pixels(BAR, dpi);
-    around + headings as i32 * pixels(HEADING, dpi) + rows as i32 * pixels(ROW, dpi)
+/// Where a message about the pointer says it is.
+pub fn point(l: LPARAM) -> (i32, i32) {
+    (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
 }
 
-fn row_height(row: &Row) -> f32 {
-    if matches!(row, Row::Heading(_)) { HEADING } else { ROW }
+pub fn instance() -> Result<HINSTANCE> {
+    Ok(unsafe { GetModuleHandleW(None)? }.into())
 }
 
-fn send(window: HWND, message: u32, w: usize, l: isize) -> isize {
+pub fn font(size: f32, weight: i32, dpi: u32) -> Owned<HFONT> {
+    unsafe {
+        Owned::new(CreateFontW(
+            -pixels(size, dpi),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        ))
+    }
+}
+
+pub fn send(window: HWND, message: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(window, message, Some(WPARAM(w)), Some(LPARAM(l))).0 }
 }
 
@@ -1065,6 +1068,9 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
     let close_soon = || {
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     };
+    if let Some(result) = picker.look.message(&picker, window, message, w, l) {
+        return result;
+    }
     match message {
         // later, because Windows is still in the middle of changing the active window
         WM_ACTIVATE if w.0 as u32 & 0xffff == WA_INACTIVE => close_soon(),
@@ -1075,18 +1081,6 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_DPICHANGED if w.0 as u32 & 0xffff != picker.dpi => close_soon(),
         WM_DPICHANGED => {}
         WM_TIMER => picker.refresh(),
-        WM_PAINT => picker.draw(),
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_MEASUREITEM => {
-            let item = unsafe { &mut *(l.0 as *mut MEASUREITEMSTRUCT) };
-            let height = picker.list.borrow().rows.get(item.itemID as usize).map_or(ROW, row_height);
-            item.itemHeight = pixels(height, picker.dpi) as u32;
-            return LRESULT(1);
-        }
-        WM_DRAWITEM => {
-            picker.draw_row(unsafe { &*(l.0 as *const DRAWITEMSTRUCT) });
-            return LRESULT(1);
-        }
         WM_CTLCOLOREDIT => unsafe {
             let dc = HDC(w.0 as _);
             SetTextColor(dc, gdi(picker.paint.front()));
@@ -1094,14 +1088,14 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
             return LRESULT(picker.back.0 as isize);
         },
         WM_COMMAND if l.0 == picker.edit.0 as isize && (w.0 >> 16) as u32 == EN_CHANGE => picker.search(),
-        WM_LBUTTONDOWN => picker.pressed.set(!picker.too_soon(true)),
+        WM_LBUTTONDOWN => picker.pressed.set(picker.press_at(l).map(|_| window)),
         WM_LBUTTONUP => {
-            let mut client = RECT::default();
-            let _ = unsafe { GetClientRect(window, &mut client) };
-            let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
-            let on_action = y >= client.bottom - pixels(BAR, picker.dpi) && x >= pixels(picker.action_left.get(), picker.dpi);
-            if picker.pressed.take() && on_action && !picker.too_soon(true) {
-                picker.confirm();
+            if picker.pressed.take() == Some(window) {
+                match picker.press_at(l) {
+                    Some(Press::Back) => picker.pick(None),
+                    Some(Press::Confirm) => picker.confirm(),
+                    None => {}
+                }
             }
         }
         // the names have to go while the controls still exist
@@ -1115,6 +1109,7 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_NCDESTROY => {
             PICKER.take();
+            picker.look.closed();
             if let Some(app) = APP.get() {
                 app.show_answer();
             }
@@ -1131,6 +1126,9 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
         let _ = unsafe { RemoveWindowSubclass(window, Some(child_proc), id) };
     }
     if let Some(picker) = picker() {
+        if let Some(result) = picker.look.message(&picker, window, message, w, l) {
+            return result;
+        }
         match (id, message) {
             (EDIT, WM_KEYDOWN) if picker.key(w.0 as u16, l) => return LRESULT(0),
             // the characters of Tab, Return and Esc, which would only beep
@@ -1146,31 +1144,20 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
             }
             // the control may draw its line again without a WM_PAINT
             (EDIT, WM_SETFOCUS) => picker.redraw_search(),
-            // the rows paint themselves, so only what is below them is cleared
-            (LIST, WM_ERASEBKGND) => unsafe {
-                let mut below = RECT::default();
-                let _ = GetClientRect(window, &mut below);
-                let count = send(window, LB_GETCOUNT, 0, 0);
-                if count > 0 {
-                    below.top = picker.place(count as usize - 1).bottom;
-                }
-                FillRect(HDC(w.0 as _), &below, *picker.back);
-                return LRESULT(1);
-            },
             (LIST, WM_MOUSEMOVE) => {
                 picker.hover(l);
                 return LRESULT(0);
             }
             // the native list would take the focus from the search field
             (LIST, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {
-                let on_app = picker.row_at(l).is_some_and(|row| picker.is_app(row));
-                picker.pressed.set(!picker.too_soon(on_app));
+                let on_app = picker.row_at(l).is_some_and(|row| picker.list.borrow().is_app(row));
+                picker.pressed.set((!picker.too_soon(on_app)).then_some(window));
                 return LRESULT(0);
             }
             (LIST, WM_LBUTTONUP) => {
-                if picker.pressed.take()
+                if picker.pressed.take() == Some(window)
                     && let Some(row) = picker.row_at(l)
-                    && !picker.too_soon(picker.is_app(row))
+                    && !picker.too_soon(picker.list.borrow().is_app(row))
                 {
                     picker.list.borrow_mut().chosen = Some(row);
                     picker.confirm();
@@ -1184,20 +1171,24 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
 }
 
 /// A colour as 0xRRGGBB, and how solid it is.
-type Colour = (u32, f32);
+pub type Colour = (u32, f32);
+
+/// The three solid ones of a design, as 0xRRGGBB.
+pub struct Colours {
+    pub dark: bool,
+    pub back: u32,
+    pub front: u32,
+    pub soft: u32,
+}
 
 /// What draws the window, in 96ths of an inch.
-struct Paint {
+pub struct Paint {
     factory: ID2D1Factory,
-    target: ID2D1DCRenderTarget,
-    brush: ID2D1SolidColorBrush,
+    pub target: ID2D1DCRenderTarget,
+    pub brush: ID2D1SolidColorBrush,
     round: ID2D1StrokeStyle,
-    write: IDWriteFactory,
-    name: IDWriteTextFormat,
-    detail: IDWriteTextFormat,
-    small: IDWriteTextFormat,
-    bold: IDWriteTextFormat,
-    dark: bool,
+    pub write: IDWriteFactory,
+    pub colours: Colours,
 }
 
 fn colour((hex, solid): Colour) -> D2D1_COLOR_F {
@@ -1211,14 +1202,14 @@ fn gdi((hex, _): Colour) -> COLORREF {
 }
 
 // the point type itself is in a crate this one does not depend on, so it comes inside a shape
-fn at(x: f32, y: f32) -> D2D1_ELLIPSE {
+pub fn at(x: f32, y: f32) -> D2D1_ELLIPSE {
     let mut shape = D2D1_ELLIPSE::default();
     (shape.point.X, shape.point.Y) = (x, y);
     shape
 }
 
 impl Paint {
-    fn new(dpi: f32, dark: bool, alpha: D2D1_ALPHA_MODE) -> Result<Paint> {
+    fn new(dpi: f32, colours: Colours, alpha: D2D1_ALPHA_MODE) -> Result<Paint> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
@@ -1239,56 +1230,82 @@ impl Paint {
             };
             let round = factory.CreateStrokeStyle(&stroke, None)?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = |size, weight| -> Result<IDWriteTextFormat> {
-                let format = write.CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                let dots = write.CreateEllipsisTrimmingSign(&format)?;
-                format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
-                Ok(format)
-            };
-            let name = format(14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let detail = format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let small = format(12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            let bold = format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            Ok(Paint { factory, target, brush, round, write, name, detail, small, bold, dark })
+            Ok(Paint { factory, target, brush, round, write, colours })
         }
     }
 
-    fn back(&self) -> Colour {
-        (if self.dark { 0x171717 } else { 0xf6f6f6 }, 1.0)
-    }
-    fn front(&self) -> Colour {
-        (if self.dark { 0xf2f2f2 } else { 0x121212 }, 1.0)
-    }
-    fn soft(&self) -> Colour {
-        (if self.dark { 0xa6a6a6 } else { 0x5a5a5a }, 1.0)
-    }
-    fn veil(&self, light: f32, dark: f32) -> Colour {
-        if self.dark { (0xffffff, dark) } else { (0, light) }
+    /// On one line, in the middle of its height, and with dots where there is no room for the rest.
+    pub fn format(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+        let (style, stretch) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+        unsafe {
+            let format = self.write.CreateTextFormat(w!("Segoe UI"), None, weight, style, stretch, size, w!("en-us"))?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let dots = self.write.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() }, &dots)?;
+            Ok(format)
+        }
     }
 
-    /// Draws on the background colour, and shows it all at once.
-    fn draw(&self, dc: HDC, place: &RECT, content: impl FnOnce()) {
+    pub fn back(&self) -> Colour {
+        (self.colours.back, 1.0)
+    }
+    pub fn front(&self) -> Colour {
+        (self.colours.front, 1.0)
+    }
+    pub fn soft(&self) -> Colour {
+        (self.colours.soft, 1.0)
+    }
+    pub fn veil(&self, light: f32, dark: f32) -> Colour {
+        if self.colours.dark { (0xffffff, dark) } else { (0, light) }
+    }
+    pub fn colour(&self, with: Colour) {
+        unsafe { self.brush.SetColor(&colour(with)) };
+    }
+
+    /// Left, top, width and height of a place given in pixels.
+    pub fn lengths(&self, place: &RECT) -> [f32; 4] {
+        let (mut dpi, mut same) = (96.0, 96.0);
+        unsafe { self.target.GetDpi(&mut dpi, &mut same) };
+        [place.left, place.top, place.right - place.left, place.bottom - place.top].map(|v| v as f32 * 96.0 / dpi)
+    }
+
+    /// Draws on the background colour, and shows it all at once. The content is drawn as if the place
+    /// started at `start`, in pixels, so a part of it can be painted alone.
+    pub fn draw(&self, dc: HDC, place: &RECT, start: (i32, i32), content: impl FnOnce()) {
         unsafe {
-            if self.target.BindDC(dc, place).is_ok() {
+            // Windows also asks for a paint when nothing shows
+            if place.right > place.left && place.bottom > place.top && self.target.BindDC(dc, place).is_ok() {
                 self.target.BeginDraw();
+                self.move_to(start);
                 self.target.Clear(Some(&colour(self.back())));
                 content();
+                self.move_to((0, 0));
                 let _ = self.target.EndDraw(None, None);
             }
         }
     }
 
-    fn fill(&self, x: f32, y: f32, width: f32, height: f32, radius: f32, with: Colour) {
+    fn move_to(&self, (left, top): (i32, i32)) {
+        let [x, y, ..] = self.lengths(&RECT { left, top, ..Default::default() });
+        let mut shift = Default::default();
+        unsafe {
+            self.target.GetTransform(&mut shift);
+            (shift.M31, shift.M32) = (-x, -y);
+            self.target.SetTransform(&shift);
+        }
+    }
+
+    /// Draws only what falls inside a place given in pixels.
+    pub fn within(&self, place: &RECT, content: impl FnOnce()) {
+        let [left, top, width, height] = self.lengths(place);
+        let place = D2D_RECT_F { left, top, right: left + width, bottom: top + height };
+        unsafe { self.target.PushAxisAlignedClip(&place, D2D1_ANTIALIAS_MODE_ALIASED) };
+        content();
+        unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    pub fn fill(&self, x: f32, y: f32, width: f32, height: f32, radius: f32, with: Colour) {
         let rect = D2D_RECT_F { left: x, top: y, right: x + width, bottom: y + height };
         unsafe {
             self.brush.SetColor(&colour(with));
@@ -1296,28 +1313,19 @@ impl Paint {
         }
     }
 
-    /// Returns how wide the text came out, which is never more than the width given.
     #[allow(clippy::too_many_arguments)]
-    fn text(&self, text: &str, format: &IDWriteTextFormat, with: Colour, x: f32, y: f32, width: f32, height: f32, trailing: bool) -> f32 {
+    pub fn text(&self, text: &str, format: &IDWriteTextFormat, with: Colour, x: f32, y: f32, width: f32, height: f32) {
         let text: Vec<u16> = text.encode_utf16().collect();
-        let mut size = DWRITE_TEXT_METRICS::default();
+        let place = D2D_RECT_F { left: x, top: y, right: x + width.max(0.0), bottom: y + height };
         unsafe {
-            let Ok(layout) = self.write.CreateTextLayout(&text, format, width.max(0.0), height) else {
-                return 0.0;
-            };
-            if trailing {
-                let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            }
             self.brush.SetColor(&colour(with));
-            self.target.DrawTextLayout(at(x, y).point, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            let _ = layout.GetMetrics(&mut size);
+            self.target.DrawText(&text, format, &place, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
-        size.width.min(width.max(0.0))
     }
 
     /// Draws a program's icon around a point, pixel for pixel so it stays sharp. The bitmap is made
     /// anew each time: it is tiny, and so there is none to lose with the target or to keep.
-    fn picture(&self, icon: &Icon, x: f32, y: f32) -> bool {
+    pub fn picture(&self, icon: &Icon, x: f32, y: f32) -> bool {
         unsafe {
             let (mut dpi, mut same) = (96.0, 96.0);
             self.target.GetDpi(&mut dpi, &mut same);
@@ -1340,8 +1348,10 @@ impl Paint {
     }
 
     /// An icon's lines on a 24 by 24 grid, the second one paler.
-    fn icon(&self, icon: &str, x: f32, y: f32, size: f32, with: Colour) {
+    pub fn icon(&self, icon: &str, x: f32, y: f32, size: f32, with: Colour) {
         let scale = size / 24.0;
+        // a small one would be too faint with the thin line
+        let wide = if size < 20.0 { 1.9 } else { 1.5 };
         let point = |a: f32, b: f32| at(x + a * scale, y + b * scale).point;
         for (line, solid) in icon.split('|').zip([1.0, 0.5]) {
             let draw = || -> Result<()> {
@@ -1372,8 +1382,8 @@ impl Paint {
                         sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     }
                     sink.Close()?;
-                    self.brush.SetColor(&colour((with.0, with.1 * solid)));
-                    self.target.DrawGeometry(&shape, &self.brush, 1.9 * scale, &self.round);
+                    self.colour((with.0, with.1 * solid));
+                    self.target.DrawGeometry(&shape, &self.brush, wide * scale, &self.round);
                     Ok(())
                 }
             };
@@ -1387,7 +1397,7 @@ fn tray_icon(light: bool) -> HICON {
     let draw = || -> Result<HICON> {
         unsafe {
             let size = GetSystemMetrics(SM_CXSMICON);
-            let paint = Paint::new(96.0, !light, D2D1_ALPHA_MODE_PREMULTIPLIED)?;
+            let paint = Paint::new(96.0, cards::colours(!light), D2D1_ALPHA_MODE_PREMULTIPLIED)?;
             let mut info = BITMAPINFO::default();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
             (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (size, -size);

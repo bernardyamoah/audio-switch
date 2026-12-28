@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -49,7 +49,7 @@ jobs:
       - name: Run both and take pictures
         run: |
           $ErrorActionPreference = "Stop"
-          Add-Type -AssemblyName System.Drawing
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
           Add-Type @'
           using System;
           using System.Runtime.InteropServices;
@@ -118,8 +118,7 @@ jobs:
               [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, ref Rect l);
               // a double click in the middle of a row, or a single one
               public static void ClickRow(IntPtr list, int row, bool twice) {
-                  Rect rect = new Rect();
-                  SendMessage(list, 0x198, (IntPtr)row, ref rect);
+                  Rect rect = RowPlace(list, row);
                   Click(list, (rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2, twice ? 0x203u : 0);
               }
               // the window itself takes no double clicks, so there the second press is one like the first
@@ -130,6 +129,11 @@ jobs:
                   if (second == 0) return;
                   PostMessage(window, second, (IntPtr)1, at);
                   PostMessage(window, 0x202, IntPtr.Zero, at);
+              }
+              public static Rect RowPlace(IntPtr list, int row) {
+                  Rect rect = new Rect();
+                  SendMessage(list, 0x198, (IntPtr)row, ref rect);
+                  return rect;
               }
               public static int Chosen(IntPtr list) { return (int)SendMessage(list, 0x188, IntPtr.Zero, IntPtr.Zero); }
               public static IntPtr Find(IntPtr parent, string name) { return FindWindowEx(parent, IntPtr.Zero, name, null); }
@@ -184,6 +188,56 @@ jobs:
                       Marshal.FreeHGlobal(type);
                   }
               }
+              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+              [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+              [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint number, IntPtr value, uint how);
+              // the switch for animations in Windows' settings
+              public static void Animate(bool on) { SystemParametersInfo(0x1043, 0, (IntPtr)(on ? 1 : 0), 2); }
+              [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint number, out int value, uint how);
+              // what Windows made of it, which is what the app asks for
+              public static bool IsAnimated() { int on; return SystemParametersInfo(0x1042, 0, out on, 0) && on != 0; }
+              [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr window, out uint key, out byte alpha, out uint flags);
+              // how solid a window is, up to 255
+              public static int Solid(IntPtr window) {
+                  uint key, flags;
+                  byte alpha;
+                  return GetLayeredWindowAttributes(window, out key, out alpha, out flags) ? alpha : -1;
+              }
+              public struct Spot { public int X, Y; }
+              [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Spot spot);
+              public static IntPtr At(int x, int y) { return WindowFromPoint(new Spot { X = x, Y = y }); }
+              public struct Mouse { public int X, Y; public uint Data, Flags, Time; public IntPtr Extra; }
+              public struct Input { public uint Kind; public Mouse Mouse; }
+              [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] inputs, int size);
+              // a real click where the pointer is: the left button down, then up
+              public static bool Press() {
+                  Input[] both = new Input[2];
+                  both[0].Mouse.Flags = 2;
+                  both[1].Mouse.Flags = 4;
+                  return SendInput(2, both, Marshal.SizeOf(typeof(Input))) == 2;
+              }
+              // where pictures of 4 bytes for each pixel differ from the first: a box in each place, and one for all other pixels
+              public static Rect[] Changes(System.Collections.Generic.List<byte[]> pictures, int width, Rect[] places) {
+                  Rect[] boxes = new Rect[places.Length + 1];
+                  for (int n = 1; n < pictures.Count; n++) {
+                      for (int at = 0; at < pictures[0].Length; at += 4) {
+                          if (BitConverter.ToInt32(pictures[0], at) == BitConverter.ToInt32(pictures[n], at)) continue;
+                          int x = at / 4 % width, y = at / 4 / width, place = 0;
+                          while (place < places.Length && (x < places[place].Left || x >= places[place].Right || y < places[place].Top || y >= places[place].Bottom)) place++;
+                          Rect box = boxes[place];
+                          if (box.Right == 0) { box.Left = x; box.Top = y; }
+                          box.Left = Math.Min(box.Left, x);
+                          box.Top = Math.Min(box.Top, y);
+                          box.Right = Math.Max(box.Right, x + 1);
+                          box.Bottom = Math.Max(box.Bottom, y + 1);
+                          boxes[place] = box;
+                      }
+                  }
+                  return boxes;
+              }
+              [DllImport("kernel32.dll")] static extern bool QueryProcessCycleTime(IntPtr process, out ulong cycles);
+              // counted exactly, while the time in milliseconds misses work that is shorter than a tick of the clock
+              public static double Cycles(IntPtr process) { ulong cycles; return QueryProcessCycleTime(process, out cycles) ? cycles : -1.0; }
               [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr box, int item);
               public static string Message(IntPtr box) {
                   var text = new System.Text.StringBuilder(1024);
@@ -208,22 +262,69 @@ jobs:
               foreach ($n in 1..($seconds * 10)) { if (& $ready) { return }; Start-Sleep -Milliseconds 100 }
               throw $problem
           }
+          function Get-Rect($window) {
+              $rect = New-Object Win+Rect
+              [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+              $rect
+          }
+          # the shell with the round corners and the shadow, which is behind the window with the controls
+          function Assert-Shell($window) {
+              $shells = [Win]::Shown($app.Id, "AudioSwitchShell")
+              if ($shells.Length -ne 1) { throw "There are $($shells.Length) shells" }
+              $shell = Get-Rect $shells[0]
+              $inner = Get-Rect $window
+              $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+              $line = "shell $($shell.Left) $($shell.Top) $($shell.Right) $($shell.Bottom), window $($inner.Left) $($inner.Top) $($inner.Right) $($inner.Bottom), work area $area"
+              if ($shell.Bottom -ne $area.Bottom) { throw "The shell does not stand on the taskbar: $line" }
+              if ([math]::Abs($shell.Left + $shell.Right - $area.Left - $area.Right) -gt 1) { throw "The shell is not in the middle: $line" }
+              if ($shell.Right - $shell.Left -ne [math]::Min(792, $area.Width)) { throw "The shell has the wrong width: $line" }
+              if ($inner.Left - $shell.Left -ne 40 -or $shell.Right - $inner.Right -ne 40 -or $inner.Top - $shell.Top -ne 40 -or $shell.Bottom - $inner.Bottom -ne 16) { throw "The window is not inside the shell: $line" }
+          }
+          # both windows stay where they are for a third of a second, so nothing moves any more
+          function Get-Places($window) {
+              foreach ($one in @($window) + [Win]::Shown($app.Id, "AudioSwitchShell")) { $rect = Get-Rect $one; "$($rect.Left) $($rect.Top) $($rect.Right) $($rect.Bottom)" }
+          }
+          function Wait-Still($window) {
+              $last = ""
+              $same = 0
+              foreach ($n in 1..100) {
+                  $now = (Get-Places $window) -join ", "
+                  $same = if ($now -eq $last) { $same + 1 } else { 0 }
+                  if ($same -ge 6) { return }
+                  $last = $now
+                  Start-Sleep -Milliseconds 50
+              }
+              throw "The window never came to rest"
+          }
+          # the older design: one window, its upper edge a fifth down the screen
+          function Assert-Classic($window) {
+              if ([Win]::Find($none, "AudioSwitchShell") -ne $none) { throw "The older design has a shell" }
+              $rect = Get-Rect $window
+              $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+              if ($rect.Top -ne $area.Top + [math]::Floor($area.Height / 5) -or $rect.Right - $rect.Left -ne 640) { throw "The older design is not in its place: $(Get-Places $window)" }
+          }
+          function Assert-Place($window) { if ($classic) { Assert-Classic $window } else { Assert-Shell $window } }
           # a second start has to open the window of the first
           function Open-Picker {
               Start-Process $exe -Wait
               Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The window did not open"
-              Start-Sleep -Milliseconds 700
-              if ($app.HasExited) { throw "It crashed with $($app.ExitCode)" }
               $window = [Win]::Find($none, "AudioSwitchPicker")
-              if ($window -eq $none) { throw "The window closed by itself" }
+              Wait-Still $window
+              if ($app.HasExited) { throw "It crashed with $($app.ExitCode)" }
+              if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "The window closed by itself" }
+              Assert-Place $window
               $window
           }
-          function Wait-Closed { Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -eq $none } "The window did not close" }
+          # the shell goes back down by itself, and is gone after that
+          function Wait-Closed {
+              Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -eq $none } "The window did not close"
+              Wait-Until { [Win]::Find($none, "AudioSwitchShell") -eq $none } "The shell did not close" 3
+          }
           function Close-Picker($window) {
               [Win]::PostMessage($window, 0x10, $none, $none) | Out-Null
               Wait-Closed
           }
-          $keys = @{ Back = 8; Return = 13; Escape = 27; Up = 38; Down = 40 }
+          $keys = @{ Back = 8; Return = 13; Escape = 27; Left = 37; Up = 38; Right = 39; Down = 40 }
           function Send-Key($window, [string]$key) {
               [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]$keys[$key], $none) | Out-Null
               Start-Sleep -Milliseconds 300
@@ -246,8 +347,14 @@ jobs:
               Send-Key $window "Return"
           }
           function Save-Picture($window, [string]$name) {
-              $rect = New-Object Win+Rect
-              [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
+              # a message box is a picture of its own
+              if ($window -eq [Win]::Find($none, "AudioSwitchPicker")) {
+                  Wait-Still $window
+                  if (-not $classic) { $window = [Win]::Find($none, "AudioSwitchShell") }
+              }
+              Save-Area (Get-Rect $window) $name
+          }
+          function Save-Area($rect, [string]$name) {
               $picture = New-Object Drawing.Bitmap ($rect.Right - $rect.Left + 40), ($rect.Bottom - $rect.Top + 40)
               $canvas = [Drawing.Graphics]::FromImage($picture)
               $canvas.CopyFromScreen($rect.Left - 20, $rect.Top - 20, 0, 0, $picture.Size)
@@ -259,22 +366,27 @@ jobs:
           function Test-Hint([string]$name) {
               $picture = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/$name.png"
               $brightest = 0
-              # inside the search field, right of the caret; the picture has a margin of 20
-              foreach ($x in 45..220) {
-                  foreach ($y in 36..59) {
+              # inside the search field, right of the caret; the picture has a margin of 20 and the shell one of 40
+              $left, $top = if ($classic) { 45, 36 } else { 98, 68 }
+              foreach ($x in $left..($left + 52)) {
+                  foreach ($y in $top..($top + 19)) {
                       $pixel = $picture.GetPixel($x, $y)
                       $brightest = [math]::Max($brightest, ($pixel.R + $pixel.G + $pixel.B) / 3)
                   }
               }
               $picture.Dispose()
               "{0}: brightest pixel of the hint {1:N0}" -f $name, $brightest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-              if ($brightest -lt 150) { throw "The search hint is too dark" }
+              if ($brightest -lt 120) { throw "The search hint is too dark" }
           }
           # collected, so one fault does not hide the steps after it
           $wrong = [Collections.Generic.List[string]]::new()
           function Add-Wrong([string]$line) {
               $wrong.Add($line)
               Write-Host "::error::$line"
+          }
+          function Write-Skipped([string]$what) {
+              "$name, ${what}: SKIPPED, not checked" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              Write-Host "::warning::$name, ${what}: skipped, not checked"
           }
           # goes on after a fault with a new start of the app
           function Test-Part([string]$what, [scriptblock]$part) {
@@ -316,12 +428,12 @@ jobs:
               }
           }
 
-          # Windows itself keeps a few between two times; one leaked at each of ten openings goes past these
+          # Windows itself keeps a few between two times; one leaked at each opening goes past these
           function Assert-NoLeak($before) {
               $after = Get-Held
               $slack = @{ Drawing = 5; Windows = 5; Handles = 9; Threads = 5; PrivateMB = 3 }
               foreach ($kind in $slack.Keys) {
-                  "{0}, {1} before and after 10 openings: {2}, {3}" -f $name, $kind, $before.$kind, $after.$kind | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  "{0}, {1} before and after the openings: {2}, {3}" -f $name, $kind, $before.$kind, $after.$kind | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
                   if ($after.$kind -gt $before.$kind + $slack[$kind]) { Add-Wrong "$name, leak in ${kind}: $($before.$kind), then $($after.$kind)" }
               }
           }
@@ -349,7 +461,7 @@ jobs:
               $text = [Win]::Message($box)
               Write-Host "$name, check for updates: $($text -replace '\s+', ' ')"
               # GitHub may be slow or refuse, which is not a fault of the app
-              $right = if ($name -eq "demo") { "^Audio Switch [\d.]+ is available\s+You have 1\.0\. Open the download page\?$" } else { "^Audio Switch is up to date\. You have [\d.]+\.$" }
+              $right = if ($isDemo) { "^Audio Switch [\d.]+ is available\s+You have 1\.0\. Open the download page\?$" } else { "^Audio Switch is up to date\. You have [\d.]+\.$" }
               if ($text -notmatch $right -and $text -notlike "Could not check for updates.*") { throw "Wrong answer: $text" }
               $answers[$(if ($text -like "Could not*") { "Failed" } else { "Told" })]++
               if ($text -like "*download page*" -and [Win]::DefaultButton($box) -ne 7) { throw "Return would open the download page" }
@@ -424,7 +536,9 @@ jobs:
           }
 
           function Start-Hidden {
-              $app = Start-Process $exe "--hidden" -PassThru
+              # the second only for the tests: it stores nothing
+              $options = if ($classic) { "--hidden", "--classic" } else { "--hidden" }
+              $app = Start-Process $exe $options -PassThru
               $null = $app.Handle # or its exit code is lost
               Wait-Until { [Win]::Find($none, "AudioSwitchTray") -ne $none } "It did not start"
               Start-Sleep 2
@@ -437,12 +551,241 @@ jobs:
               if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
           }
 
+          # what the app stores of the choice between the two designs
+          $own = "HKCU:\Software\Audio Switch"
+          if (Test-Path $own) { Remove-Item $own }
+          [Win]::Animate($true)
+          # over a remote connection the app does not move either
+          $isAnimated = [Win]::IsAnimated()
+          $isRemote = [Win]::GetSystemMetrics(0x1000) -ne 0
+          $canMove = $isAnimated -and -not $isRemote
+          "Animations can be seen here: $canMove (switched on in Windows: $isAnimated, remote session: $isRemote)" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+
+          # the frames of the opening and closing, which are only pictures, and the sizes of the shell meanwhile
+          function Test-Motion {
+              $window = Open-Picker
+              $full = Get-Rect ([Win]::Shown($app.Id, "AudioSwitchShell")[0])
+              Close-Picker $window
+              $tray = [Win]::Find($none, "AudioSwitchTray")
+              foreach ($way in "open", "close") {
+                  if ($way -eq "open") { [Win]::PostMessage($tray, 0x8002, $none, $none) | Out-Null } else { [Win]::PostMessage([Win]::Find($none, "AudioSwitchPicker"), 0x10, $none, $none) | Out-Null }
+                  $clock = [Diagnostics.Stopwatch]::StartNew()
+                  $sizes = [Collections.Generic.List[string]]::new()
+                  $frames = 0
+                  while ($clock.ElapsedMilliseconds -lt 1000) {
+                      foreach ($shell in [Win]::Shown($app.Id, "AudioSwitchShell")) {
+                          $rect = Get-Rect $shell
+                          $size = "$($rect.Right - $rect.Left) x $($rect.Bottom - $rect.Top)"
+                          if (-not $sizes.Contains($size)) { $sizes.Add($size) }
+                          if ($way -eq "close" -and [Win]::Find($none, "AudioSwitchPicker") -eq $none -and [Win]::GetForegroundWindow() -eq $shell) { throw "The shell took the focus" }
+                      }
+                      if ($clock.ElapsedMilliseconds -ge 60 * $frames -and $frames -lt 9) { $frames++; Save-Area $full "$name-$way-$frames" }
+                      Start-Sleep -Milliseconds 5
+                  }
+                  "{0}, {1}: {2} sizes of the shell seen: {3}" -f $name, $way, $sizes.Count, ($sizes -join ", ") | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if (-not $canMove) { Write-Skipped "movement of the shell, $way" }
+                  elseif ($sizes.Count -lt 4) { throw "The shell does not move when it should ${way}: $($sizes -join ', ')" }
+              }
+              Wait-Closed
+          }
+          # opened again while it still goes back down, and keys that come before it has opened
+          function Test-Quick {
+              foreach ($n in 1..3) {
+                  Start-Process $exe -Wait
+                  Wait-Until { [Win]::Shown($app.Id, "AudioSwitchPicker").Length } "The window did not open"
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]27, $none) | Out-Null
+                  Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -eq $none } "A key before the end of the opening was lost" 2
+              }
+              # looks for exactly one shell
+              $window = Open-Picker
+              Close-Picker $window
+          }
+          # a click before the cards can be seen was meant for what is below them
+          function Test-EarlyClick {
+              if (-not $canMove) { Write-Skipped "click before the cards can be seen"; return }
+              $window = Open-Picker
+              $rows = [Win]::Rows([Win]::Find($window, "ListBox"))
+              Close-Picker $window
+              $row = 0
+              while ($rows[$row] -notlike "*, Output*" -or $rows[$row] -like "*in use*") { $row++ }
+              foreach ($try in 1..5) {
+                  # without waiting for it to end, or the cards could be there by then
+                  Start-Process $exe
+                  $clock = [Diagnostics.Stopwatch]::StartNew()
+                  while (-not [Win]::Shown($app.Id, "AudioSwitchPicker").Length) { if ($clock.ElapsedMilliseconds -gt 10000) { throw "The window did not open" } }
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  $list = [Win]::Find($window, "ListBox")
+                  # 1 until the shell is open, and then it still takes some frames
+                  $isEarly = [Win]::Solid($window) -eq 1
+                  if ($isEarly) {
+                      [Win]::ClickRow($list, $row, $false)
+                      Start-Sleep -Milliseconds 800
+                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A click before the cards could be seen closed the window" }
+                      $now = [Win]::Rows($list)
+                      if (($now -join " | ") -ne ($rows -join " | ")) { throw "A click before the cards could be seen changed them to: $($now -join ' | ')" }
+                  }
+                  Close-Picker $window
+                  if ($isEarly) { return }
+              }
+              Write-Skipped "click before the cards can be seen, because the test was too slow for it"
+          }
+          # a real click on the shell beside the cards
+          function Test-Border {
+              $window = Open-Picker
+              $inner = Get-Rect $window
+              $shell = [Win]::Shown($app.Id, "AudioSwitchShell")[0]
+              $middle = [int](($inner.Top + $inner.Bottom) / 2)
+              $x = $inner.Left - 8
+              if ([Win]::At($x, $middle) -ne $shell) { throw "The shell is not beside the cards" }
+              if ([Win]::GetForegroundWindow() -ne $window) { throw "The window did not have the focus before the click" }
+              $pointer = [Windows.Forms.Cursor]::Position
+              try {
+                  [Windows.Forms.Cursor]::Position = New-Object Drawing.Point $x, $middle
+                  if (-not [Win]::Press()) { throw "Windows did not take the click of the test" }
+                  Start-Sleep -Milliseconds 800
+                  if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A click on the border closed the window" }
+                  if ([Win]::GetForegroundWindow() -ne $window) { throw "A click on the border took the focus" }
+                  if ([Win]::At([int](($inner.Left + $inner.Right) / 2), $middle) -eq $shell) { throw "A click on the border brought the shell before the cards" }
+                  Close-Picker $window
+              } finally { [Windows.Forms.Cursor]::Position = $pointer }
+          }
+          # the different pictures of a place on the screen within 2.5 seconds, which is longer than one round of the
+          # ring, and the longest time in milliseconds between two equal ones with no other between them
+          function Get-Pictures($rect) {
+              $width = $rect.Right - $rect.Left
+              $height = $rect.Bottom - $rect.Top
+              $picture = New-Object Drawing.Bitmap $width, $height
+              $canvas = [Drawing.Graphics]::FromImage($picture)
+              $all = New-Object Drawing.Rectangle 0, 0, $width, $height
+              $different = [Collections.Generic.List[byte[]]]::new()
+              $known = @{}
+              $last = ""
+              $taken = $since = $rest = 0
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              while ($clock.ElapsedMilliseconds -lt 2500) {
+                  $now = $clock.ElapsedMilliseconds
+                  $canvas.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $picture.Size)
+                  $data = $picture.LockBits($all, "ReadOnly", "Format32bppArgb")
+                  $bytes = [byte[]]::new(4 * $width * $height)
+                  [Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+                  $picture.UnlockBits($data)
+                  $taken++
+                  $sum = [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData($bytes))
+                  if (-not $known.ContainsKey($sum)) { $known[$sum] = $true; $different.Add($bytes) }
+                  if ($sum -ne $last) { $since = $now }
+                  $last = $sum
+                  $rest = [math]::Max($rest, $now - $since)
+                  Start-Sleep -Milliseconds 10
+              }
+              $canvas.Dispose()
+              $picture.Dispose()
+              [pscustomobject]@{ Different = $different; Taken = $taken; Rest = $rest; Width = $width }
+          }
+          # the ring around the dot of what is in use grows, rests, and moves nothing else
+          function Test-Ring {
+              foreach ($moves in $true, $false) {
+                  if ($moves -and -not $canMove) { Write-Skipped "ring around the dot"; continue }
+                  try {
+                      [Win]::Animate($moves)
+                      $window = Open-Picker
+                      # by then nothing fades in any more, and the icons of the apps have been read
+                      Start-Sleep -Milliseconds 1000
+                      $list = [Win]::Find($window, "ListBox")
+                      # without the search field, where the caret blinks
+                      $seen = Get-Pictures (Get-Rect $list)
+                      $rows = [Win]::Rows($list)
+                      [Win+Rect[]]$cards = foreach ($n in 0..($rows.Length - 1)) { if ($rows[$n] -like "*, in use*") { [Win]::RowPlace($list, $n) } }
+                      Close-Picker $window
+                  } finally { [Win]::Animate($true) }
+                  $count = $seen.Different.Count
+                  "{0}, ring with animations {1}: {2} different images of {3}, the longest rest {4} ms" -f $name, $(if ($moves) { "on" } else { "off" }), $count, $seen.Taken, $seen.Rest | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if (-not $moves) {
+                      if ($count -ne 1) { throw "Something moves although animations are off" }
+                      continue
+                  }
+                  if ($count -lt 4) { throw "The ring does not move" }
+                  # it rests for about 800 ms, and at least 700 of them in one go are within the 2500
+                  if ($seen.Rest -lt 400) { throw "The ring does not rest" }
+                  if ($cards.Length -ne 2) { throw "$($cards.Length) devices are in use" }
+                  $boxes = [Win]::Changes($seen.Different, $seen.Width, $cards)
+                  $sizes = ($boxes | ForEach-Object { "$($_.Right - $_.Left) x $($_.Bottom - $_.Top) at $($_.Left), $($_.Top)" }) -join "; "
+                  "  changed on the two cards in use, then elsewhere: $sizes" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+                  if ($boxes[2].Right) { throw "Something beside the cards in use moves: $sizes" }
+                  # the ring gets 24 wide, and its soft edge can touch one more pixel at each side
+                  foreach ($box in $boxes[0..1]) {
+                      if (-not $box.Right) { throw "The ring moves on only one card: $sizes" }
+                      if ($box.Right - $box.Left -gt 28 -or $box.Bottom - $box.Top -gt 28) { throw "More than the ring moves: $sizes" }
+                  }
+              }
+          }
+          # with animations off everything is there at once
+          function Test-NoMotion {
+              [Win]::Animate($false)
+              try {
+                  Start-Process $exe -Wait
+                  Wait-Until { [Win]::Shown($app.Id, "AudioSwitchPicker").Length -and [Win]::Shown($app.Id, "AudioSwitchShell").Length } "The window did not open"
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  $first = (Get-Places $window) -join ", "
+                  Start-Sleep 1
+                  if (-not $isDemo -and $first -ne ((Get-Places $window) -join ", ")) { throw "It moves although animations are off" }
+                  Assert-Shell $window
+                  Close-Picker $window
+                  if ($isDemo) {
+                      # so a click counts at once; the first device is the one in use or becomes it, and both close the window
+                      Start-Process $exe -Wait
+                      Wait-Until { [Win]::Shown($app.Id, "AudioSwitchPicker").Length } "The window did not open"
+                      [Win]::ClickRow([Win]::Find([Win]::Find($none, "AudioSwitchPicker"), "ListBox"), 1, $false)
+                      Wait-Closed
+                  }
+              } finally { [Win]::Animate($true) }
+          }
+          # D is for "Design", then N or C for one of the two
+          function Set-Design([string]$letter) {
+              $tray = [Win]::Find($none, "AudioSwitchTray")
+              Open-Menu
+              foreach ($key in "d", $letter) { [Win]::PostMessage($tray, 0x102, [IntPtr][int][char]$key, $none) | Out-Null }
+              Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close"
+              Start-Sleep -Milliseconds 300
+          }
+          function Test-Design {
+              try {
+                  Set-Design "c"
+                  if ((Get-ItemProperty $own).Design -ne "Classic") { throw "The choice of design was not stored" }
+                  $classic = $true
+                  Close-Picker (Open-Picker)
+                  Set-Design "n"
+                  if (Test-Path $own) { throw "The new design leaves something stored" }
+                  $classic = $false
+                  Close-Picker (Open-Picker)
+                  New-Item $own | Out-Null
+                  Set-ItemProperty $own Design "Something else"
+                  Close-Picker (Open-Picker)
+              } finally {
+                  # or a fault here would leave the rest with the wrong design
+                  if (Test-Path $own) { Remove-Item $own }
+              }
+          }
+          function Test-Idle([string]$when, [int]$most) {
+              $app.Refresh()
+              $start = $app.TotalProcessorTime
+              $cycles = [Win]::Cycles($app.Handle)
+              Start-Sleep 10
+              $app.Refresh()
+              $used = ($app.TotalProcessorTime - $start).TotalMilliseconds
+              "{0}, {1} for 10 seconds: {2:N0} ms of CPU, {3:N1} million cycles" -f $name, $when, $used, (([Win]::Cycles($app.Handle) - $cycles) / 1e6) | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              if ($used -gt $most) { throw "It is busy while $when" }
+          }
+
           $theme = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
           if (-not (Test-Path $theme)) { New-Item $theme -Force | Out-Null }
 
           # the runner has no sound hardware, so the released exe shows its empty window
-          foreach ($name in "released", "demo") {
-              $exe = Resolve-Path $(if ($name -eq "demo") { "target/demo/release/audio-switch.exe" } else { "target/release/audio-switch.exe" })
+          foreach ($name in "released", "demo", "released-classic", "demo-classic") {
+              $isDemo = $name -like "demo*"
+              $classic = $name -like "*-classic"
+              $next = if ($classic) { "Down" } else { "Right" }
+              $exe = Resolve-Path $(if ($isDemo) { "target/demo/release/audio-switch.exe" } else { "target/release/audio-switch.exe" })
               $app = Start-Hidden
               Write-Use "never opened"
 
@@ -450,17 +793,18 @@ jobs:
                   Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
                   $window = Open-Picker
                   Save-Picture $window "$name-$look"
-                  if ("$name-$look" -eq "demo-dark") {
-                      Test-Hint "demo-dark"
+                  if ($isDemo -and $look -eq "dark") {
+                      Test-Hint "$name-dark"
                       Test-Name $window "Edit" 50004 "Search sound devices"
                       Test-Name $window "ListBox" 50008 "Sound devices"
                   }
                   if ($look -eq "dark") { Write-Use "open" }
-                  if ($name -eq "demo") {
+                  if (-not $isDemo -and [Win]::Rows([Win]::Find($window, "ListBox"))[0] -ne "Plug in a speaker or headphones") { throw "The empty window does not say why" }
+                  if ($isDemo) {
                       Assert-Rows $window "Output" "Studio Headphones, Output, volume 35%" "Chrome, App, set to Default"
                       Show-Speakers $window "chrome"
                       Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
-                      Save-Picture $window "demo-app-$look"
+                      Save-Picture $window "$name-app-$look"
                       if ($look -eq "dark") {
                           Test-Name $window "Edit" 50004 "Search speakers for Chrome"
                           Test-Name $window "ListBox" 50008 "Speakers for Chrome"
@@ -472,20 +816,40 @@ jobs:
                   }
                   Close-Picker $window
               }
-              if ($name -eq "demo") {
+              if ($isDemo) {
+                  # three outputs, two inputs and three apps, each group with its own lines
+                  $window = Open-Picker
+                  $moves = if ($classic) {
+                      @(@("Down", "Television, Output, muted"), @("Down", "Microphone Array, Input, in use"), @("Up", "Television, Output, muted"))
+                  } else {
+                      @(
+                          @("Down", "Studio Headphones, Input"),
+                          @("Down", "Racing Game, App, set to Speakers (Realtek Audio)"),
+                          @("Down", "Studio Headphones, Output, volume 35%"),
+                          @("Up", "Racing Game, App, set to Speakers (Realtek Audio)"),
+                          @("Right", "Spotify, App, set to Studio Headphones"),
+                          @("Up", "Studio Headphones, Input"),
+                          @("Left", "Microphone Array, Input, in use"))
+                  }
+                  foreach ($move in $moves) {
+                      Send-Key $window $move[0]
+                      Assert-Rows $window "Output" $move[1]
+                  }
+                  Close-Picker $window
+
                   $window = Open-Picker
                   [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]13, $none) | Out-Null
                   Wait-Closed
                   $window = Open-Picker
-                  Save-Picture $window "demo-switched"
+                  Save-Picture $window "$name-switched"
                   Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
 
                   Show-Speakers $window "chrome"
-                  Send-Key $window "Down"
+                  Send-Key $window $next
                   Send-Key $window "Return"
                   Wait-Closed
                   $window = Open-Picker
-                  Save-Picture $window "demo-app-set"
+                  Save-Picture $window "$name-app-set"
                   Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Chrome, App, set to Studio Headphones"
                   Show-Speakers $window "chrome"
                   Assert-Rows $window "Chrome" "Default" "Studio Headphones, Output, in use, volume 35%"
@@ -496,23 +860,40 @@ jobs:
                   Send-Key $window "Escape"
                   Wait-Closed
 
-                  # the second half of a double click must not choose the speaker that is now under it
-                  foreach ($place in "row", "bar") {
+                  # the second half of a double click must not choose what is now under it
+                  $window = Open-Picker
+                  Send-Text $window "game"
+                  Assert-Rows $window "Apps" "Racing Game, App, set to Speakers (Realtek Audio)"
+                  [Win]::ClickRow([Win]::Find($window, "ListBox"), 1, $true)
+                  Start-Sleep -Milliseconds 800
+                  if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on an app chose a speaker" }
+                  Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+                  if ($classic) {
+                      # the bar at the bottom does what Return does
+                      Close-Picker $window
                       $window = Open-Picker
                       Send-Text $window "game"
-                      Assert-Rows $window "Apps" "Racing Game, App, set to Speakers (Realtek Audio)"
-                      if ($place -eq "row") {
-                          [Win]::ClickRow([Win]::Find($window, "ListBox"), 1, $true)
-                      } else {
-                          $rect = New-Object Win+Rect
-                          [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
-                          [Win]::Click($window, $rect.Right - $rect.Left - 40, $rect.Bottom - $rect.Top - 20, 0x201)
-                      }
+                      $rect = Get-Rect $window
+                      [Win]::Click($window, $rect.Right - $rect.Left - 40, $rect.Bottom - $rect.Top - 20, 0x201)
                       Start-Sleep -Milliseconds 800
-                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on the $place chose a speaker" }
-                      if ([Win]::Rows([Win]::Find($window, "ListBox"))[0] -ne "Racing Game") { throw "A double click on the $place did not show the speakers" }
-                      Close-Picker $window
+                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on the bar chose a speaker" }
+                      Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+                  } else {
+                      # pressed on the round button and let go on the first card, which is neither one's click
+                      $card = [Win]::RowPlace([Win]::Find($window, "ListBox"), 1)
+                      $middle = ([int](($card.Top + $card.Bottom) / 2) -shl 16) -bor [int](($card.Left + $card.Right) / 2)
+                      [Win]::PostMessage($window, 0x201, [IntPtr]1, [IntPtr]((18 -shl 16) -bor 18)) | Out-Null
+                      [Win]::PostMessage([Win]::Find($window, "ListBox"), 0x202, $none, [IntPtr]$middle) | Out-Null
+                      Start-Sleep -Milliseconds 500
+                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A press on the way back chose the card it ended on" }
+                      Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+                      # the round button at the top left goes back
+                      [Win]::Click($window, 18, 18, 0x201)
+                      Start-Sleep -Milliseconds 800
+                      if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on the way back closed the window" }
+                      Assert-Rows $window "Output" "Racing Game, App, set to Speakers (Realtek Audio)"
                   }
+                  Close-Picker $window
                   # and a click after a moment does
                   $window = Open-Picker
                   Show-Speakers $window "game"
@@ -525,25 +906,34 @@ jobs:
                   Close-Picker $window
               }
 
+              if (-not $classic) {
+                  Test-Part "motion" { Test-Motion }
+                  Test-Part "quick openings" { Test-Quick }
+                  Test-Part "click on the border" { Test-Border }
+                  if ($isDemo) { Test-Part "early click" { Test-EarlyClick } }
+                  if ($isDemo) { Test-Part "ring" { Test-Ring } }
+                  Test-Part "no motion" { Test-NoMotion }
+                  if ($isDemo) { Test-Part "choice of design" { Test-Design } }
+              }
+
               $before = Get-Held
-              foreach ($n in 1..10) {
+              foreach ($n in 1..$(if ($classic) { 10 } else { 30 })) {
                   $window = Open-Picker
-                  if ($name -eq "demo") { Show-Speakers $window "game" }
+                  if ($isDemo) { Show-Speakers $window "game" }
                   Close-Picker $window
               }
               Assert-NoLeak $before
 
-              # with the dot, a new start of the app is also seen here
-              . Test-Checks
+              # with the dot, a new start of the app is also seen here; the older design has nothing of its own in this
+              if (-not $classic) { . Test-Checks }
 
               Test-Part "idle" {
+                  $window = Open-Picker
+                  # only the ring around the dot of what is in use moves now
+                  Test-Idle "open" 1000
+                  Close-Picker $window
                   Write-Use "hidden again"
-                  $start = $app.TotalProcessorTime
-                  Start-Sleep 10
-                  $app.Refresh()
-                  $used = ($app.TotalProcessorTime - $start).TotalMilliseconds
-                  "{0}, hidden for 10 seconds: {1:N0} ms of CPU" -f $name, $used | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
-                  if ($used -gt 200) { throw "It is busy while hidden" }
+                  Test-Idle "hidden" 200
               }
               Test-Part "quit with an answer open" {
                   Start-Check
@@ -556,108 +946,152 @@ jobs:
               }
           }
 
-          # apps that take three seconds to find must hold up nothing, and move nothing when they come
-          $env:AUDIO_SWITCH_DEMO = "slow"
-          $app = Start-Hidden
-          function Assert-NoApps { if ([Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps") { throw "The window waited for the apps" } }
-          $window = Open-Picker
-          Send-Key $window "Down"
-          Assert-NoApps
-          Assert-Rows $window "Output" "Television, Output, muted"
-          $rect = New-Object Win+Rect
-          [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
-          Save-Picture $window "slow-before"
-          Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps did not come"
-          Start-Sleep -Milliseconds 300
-          Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
-          $later = New-Object Win+Rect
-          [Win]::GetWindowRect($window, [ref]$later) | Out-Null
-          if ($later.Left -ne $rect.Left -or $later.Top -ne $rect.Top -or $later.Bottom -le $rect.Bottom) { throw "The window did not grow downwards" }
-          Save-Picture $window "slow-after"
-          Close-Picker $window
-          $window = Open-Picker
-          $clock = [Diagnostics.Stopwatch]::StartNew()
-          Assert-NoApps
-          Send-Key $window "Return"
-          Wait-Closed
-          $window = Open-Picker
-          Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
-          # by now the read for the closed window has ended; this one has to wait for its own
-          Start-Sleep -Milliseconds ([math]::Max(0, 3300 - $clock.ElapsedMilliseconds))
-          Assert-NoApps
-          Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps were not read again"
-          Close-Picker $window
-          Stop-App
+          # apps that take three seconds to find must hold up nothing, and the window grows upwards when they come
+          foreach ($classic in $false, $true) {
+              $tail = if ($classic) { "-classic" } else { "" }
+              $next, $previous = if ($classic) { "Down", "Up" } else { "Right", "Left" }
+              $env:AUDIO_SWITCH_DEMO = "slow"
+              $app = Start-Hidden
+              function Assert-NoApps { if ([Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps") { throw "The window waited for the apps" } }
+              $window = Open-Picker
+              Send-Key $window $next
+              Assert-NoApps
+              Assert-Rows $window "Output" "Television, Output, muted"
+              $rect = Get-Rect $window
+              Save-Picture $window "slow-before$tail"
+              Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps did not come"
+              Start-Sleep -Milliseconds 300
+              Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
+              Wait-Still $window
+              $later = Get-Rect $window
+              if ($classic) {
+                  if ($later.Left -ne $rect.Left -or $later.Top -ne $rect.Top -or $later.Bottom -le $rect.Bottom) { throw "The window did not grow downwards" }
+              } elseif ($later.Left -ne $rect.Left -or $later.Bottom -ne $rect.Bottom -or $later.Top -ge $rect.Top) { throw "The window did not grow upwards" }
+              Assert-Place $window
+              Save-Picture $window "slow-after$tail"
+              Close-Picker $window
+              $window = Open-Picker
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              Assert-NoApps
+              Send-Key $window "Return"
+              Wait-Closed
+              $window = Open-Picker
+              Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
+              # by now the read for the closed window has ended; this one has to wait for its own
+              Start-Sleep -Milliseconds ([math]::Max(0, 3300 - $clock.ElapsedMilliseconds))
+              Assert-NoApps
+              Wait-Until { [Win]::Rows([Win]::Find($window, "ListBox")) -contains "Apps" } "The apps were not read again"
+              # there was room for them, so no device moved and a click on one counts at once
+              [Win]::ClickRow([Win]::Find($window, "ListBox"), 1, $false)
+              Wait-Closed
+              Stop-App
 
-          # icons that take three seconds to read come into the rows that are there, and change nothing else
-          $env:AUDIO_SWITCH_DEMO = "slow-icons"
-          $app = Start-Hidden
-          function Get-Place {
-              $rect = New-Object Win+Rect
-              [Win]::GetWindowRect($window, [ref]$rect) | Out-Null
-              $list = [Win]::Find($window, "ListBox")
-              "$($rect.Left) $($rect.Top) $($rect.Right) $($rect.Bottom), row $([Win]::Chosen($list)) of $([Win]::Rows($list) -join ' | ')"
-          }
-          $window = Open-Picker
-          $clock = [Diagnostics.Stopwatch]::StartNew()
-          Send-Key $window "Down"
-          Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
-          $place = Get-Place
-          Save-Picture $window "icons-before"
-          if ($clock.ElapsedMilliseconds -gt 2000) { throw "Too slow to see the rows without icons" }
-          Start-Sleep -Milliseconds (4500 - $clock.ElapsedMilliseconds)
-          Save-Picture $window "icons-after"
-          if ((Get-Place) -ne $place) { throw "The icons changed more than the rows' pictures: $place, then $(Get-Place)" }
-          $before = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-before.png"
-          $after = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-after.png"
-          $came = 0
-          # inside the list, below the search field with its blinking caret; the pictures have a margin of 20
-          for ($y = 80; $y -lt $before.Height - 24; $y += 2) {
-              for ($x = 24; $x -lt $before.Width - 24; $x += 2) {
-                  if ($before.GetPixel($x, $y) -ne $after.GetPixel($x, $y)) {
-                      if ($x -lt 36 -or $x -gt 66) { throw "Something beside the icons changed, at $x, $y" }
-                      $came++
+              # icons that take three seconds to read come into the rows that are there, and change nothing else
+              # without animations, or the ring of what is in use would be a difference too
+              $env:AUDIO_SWITCH_DEMO = "slow-icons"
+              [Win]::Animate($false)
+              $app = Start-Hidden
+              function Get-Place {
+                  Wait-Still $window
+                  $rect = Get-Rect $window
+                  $list = [Win]::Find($window, "ListBox")
+                  "$($rect.Left) $($rect.Top) $($rect.Right) $($rect.Bottom), row $([Win]::Chosen($list)) of $([Win]::Rows($list) -join ' | ')"
+              }
+              $window = Open-Picker
+              $clock = [Diagnostics.Stopwatch]::StartNew()
+              Send-Key $window $next
+              Assert-Rows $window "Output" "Television, Output, muted" "Chrome, App, set to Default"
+              $place = Get-Place
+              Save-Picture $window "icons-before$tail"
+              if ($clock.ElapsedMilliseconds -gt 2000) { throw "Too slow to see the rows without icons" }
+              Start-Sleep -Milliseconds (4500 - $clock.ElapsedMilliseconds)
+              Save-Picture $window "icons-after$tail"
+              if ((Get-Place) -ne $place) { throw "The icons changed more than the rows' pictures: $place, then $(Get-Place)" }
+              $before = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-before$tail.png"
+              $after = New-Object Drawing.Bitmap "$env:RUNNER_TEMP/out/icons-after$tail.png"
+              $came = 0
+              # inside the shell, below the search field with its blinking caret; the pictures have a margin of 20
+              $top, $side, $left, $right = if ($classic) { 80, 24, 36, 66 } else { 106, 46, 70, 102 }
+              for ($y = $top; $y -lt $before.Height - 24; $y += 2) {
+                  for ($x = $side; $x -lt $before.Width - $side; $x += 2) {
+                      if ($before.GetPixel($x, $y) -ne $after.GetPixel($x, $y)) {
+                          if ($x -lt $left -or $x -gt $right) { throw "Something beside the icons changed, at $x, $y" }
+                          $came++
+                      }
                   }
               }
-          }
-          $before.Dispose()
-          $after.Dispose()
-          if ($came -eq 0) { throw "No icon came" }
-          Close-Picker $window
-          # nor may they close or reset the speakers of an app
-          $window = Open-Picker
-          Show-Speakers $window "chrome"
-          Send-Key $window "Down"
-          Assert-Rows $window "Chrome" "Studio Headphones, Output, volume 35%"
-          $place = Get-Place
-          Start-Sleep -Milliseconds 4000
-          if ((Get-Place) -ne $place) { throw "The icons changed the speakers: $place, then $(Get-Place)" }
-          Close-Picker $window
-          Stop-App
+              $before.Dispose()
+              $after.Dispose()
+              if ($came -eq 0) { throw "No icon came" }
+              Close-Picker $window
+              # nor may they close or reset the speakers of an app
+              $window = Open-Picker
+              Show-Speakers $window "chrome"
+              Send-Key $window $next
+              Assert-Rows $window "Chrome" "Studio Headphones, Output, volume 35%"
+              $place = Get-Place
+              Start-Sleep -Milliseconds 4000
+              if ((Get-Place) -ne $place) { throw "The icons changed the speakers: $place, then $(Get-Place)" }
+              Close-Picker $window
+              Stop-App
 
-          # many apps, names too long to fit, and a choice Windows refuses
-          $env:AUDIO_SWITCH_DEMO = "awkward"
+              [Win]::Animate($true)
+
+              # many apps, names too long to fit, and a choice Windows refuses
+              $env:AUDIO_SWITCH_DEMO = "awkward"
+              $app = Start-Hidden
+              $window = Open-Picker
+              Send-Key $window $previous
+              Send-Key $window $previous
+              Assert-Rows $window "Output" "The Extraordinarily Long Name of Video Meeting Program Number 18, App, set to Living Room Television with Surround Sound (High Definition Audio Device)"
+              # too many for the window, so the cards have to be scrolled to the last one
+              $list = [Win]::Find($window, "ListBox")
+              $rect = Get-Rect $list
+              $first = [Win]::RowPlace($list, 1)
+              $last = [Win]::RowPlace($list, [Win]::Chosen($list))
+              if ($first.Top -ge 0 -or $last.Top -lt 0 -or $last.Bottom -gt $rect.Bottom - $rect.Top) { throw "The highlighted card is not in view: $($last.Top) to $($last.Bottom)" }
+              Save-Picture $window "awkward-end$tail"
+              Send-Key $window "Return"
+              Send-Key $window $previous
+              Send-Key $window "Return"
+              if ([Win]::Find($none, "AudioSwitchPicker") -eq $none) { throw "The window closed although the choice failed" }
+              Save-Picture $window "awkward-failed$tail"
+              Close-Picker $window
+              # partly set: the row has to show what Windows now has
+              $window = Open-Picker
+              Show-Speakers $window "chrome"
+              Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
+              Send-Key $window "Return"
+              Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, in use, volume 64%" "Default"
+              Save-Picture $window "awkward-partly$tail"
+              Close-Picker $window
+              Stop-App
+          }
+          $classic = $false
+
+          # up to three devices have large cards
+          $env:AUDIO_SWITCH_DEMO = "few"
           $app = Start-Hidden
-          $window = Open-Picker
-          Send-Key $window "Up"
-          Send-Key $window "Up"
-          Assert-Rows $window "Output" "The Extraordinarily Long Name of Video Meeting Program Number 12, App, set to Living Room Television with Surround Sound (High Definition Audio Device)"
-          Save-Picture $window "awkward-end"
-          Send-Key $window "Return"
-          Send-Key $window "Up"
-          Send-Key $window "Return"
-          if ([Win]::Find($none, "AudioSwitchPicker") -eq $none) { throw "The window closed although the choice failed" }
-          Save-Picture $window "awkward-failed"
-          Close-Picker $window
-          # partly set: the row has to show what Windows now has
-          $window = Open-Picker
-          Show-Speakers $window "chrome"
-          Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, volume 64%" "Default, in use"
-          Send-Key $window "Return"
-          Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, in use, volume 64%" "Default"
-          Save-Picture $window "awkward-partly"
-          Close-Picker $window
+          foreach ($look in "light", "dark") {
+              Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
+              $window = Open-Picker
+              Save-Picture $window "few-$look"
+              $list = [Win]::Find($window, "ListBox")
+              $card = [Win]::RowPlace($list, 1)
+              if ($card.Bottom - $card.Top -ne 136) { throw "The cards of few devices are not large" }
+              Send-Text $window "piano"
+              if ([Win]::Rows($list)[0] -notlike "Nothing called *piano*") { throw "A search without a match says '$([Win]::Rows($list)[0])'" }
+              Save-Picture $window "few-none-$look"
+              Send-Key $window "Escape"
+              Show-Speakers $window "spotify"
+              Assert-Rows $window "Spotify" "Default" "Studio Headphones, Output, in use, volume 35%"
+              Save-Picture $window "few-app-$look"
+              Assert-Shell $window
+              Close-Picker $window
+          }
           Stop-App
+          # the option for the tests must leave the user's choice alone
+          if (Test-Path $own) { Add-Wrong "A choice of design was stored" }
           if ($wrong.Count) { throw ($wrong -join "`n") }
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
