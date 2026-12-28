@@ -1,9 +1,10 @@
 // node check.mjs
 import assert from 'node:assert'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 
-const code = readFileSync(new URL('public/main.js', import.meta.url), 'utf8')
+const read = (name) => readFileSync(new URL(`public/${name}`, import.meta.url), 'utf8')
+const code = read('main.js')
 const { systemOf, isShortcut, matching, nextAfter, moveIn } = runInNewContext(`${code};({ systemOf, isShortcut, matching, nextAfter, moveIn })`, {
   navigator: {},
   document: { documentElement: { classList: { add() {} } } },
@@ -37,4 +38,27 @@ assert.equal(moves('a'), 'bfcd')
 assert.equal(moves('b'), 'cace')
 assert.equal(moves('c'), 'dbda')
 assert.equal(moves('f'), 'aebc')
+
+const pages = readdirSync(new URL('public', import.meta.url)).filter((name) => name.endsWith('.html'))
+for (const page of pages) assert(read(page).match(/<footer[^]*<\/footer>/)?.[0].includes('href="/whats-new"'), page)
+assert(read('sitemap.xml').includes('<loc>https://audioswitch.bernardyamoah.com/whats-new</loc>'))
+
+const news = read('whats-new.html')
+const versions = [...news.matchAll(/<article class="version" id="v(\d+)-(\d+)">\s*<div class="when"><h2>([\d.]+)<\/h2><time datetime="([^"]+)">([^<]+)<\/time>/g)]
+assert(versions.length && versions.length === news.split('<article').length - 1)
+versions.forEach(([, major, minor, name, date, shown], at) => {
+  assert.equal(name, `${major}.${minor}`)
+  // an impossible day throws or becomes another one
+  const day = new Date(`${date}T00:00Z`)
+  assert.equal(day.toISOString().slice(0, 10), date)
+  assert.equal(day.toLocaleDateString('en-GB', { dateStyle: 'long', timeZone: 'UTC' }), shown)
+  const older = versions[at + 1]
+  if (older) assert((major - older[1] || minor - older[2]) > 0 && date >= older[4], `${name} is above ${older[3]}`)
+})
+
+// the pictures' symbols are copies of the home page's
+const symbols = (page) => new Map([...page.matchAll(/<symbol id="([^"]+)".*<\/symbol>/g)].map(([all, id]) => [id, all]))
+const [copies, originals] = [symbols(news), symbols(read('index.html'))]
+for (const [id, symbol] of copies) assert.equal(symbol, originals.get(id))
+for (const [, id] of news.matchAll(/<use href="#([^"]+)"/g)) assert(copies.has(id), id)
 console.log('ok')
