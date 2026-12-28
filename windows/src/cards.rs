@@ -26,7 +26,7 @@ const LINE: f32 = 18.0;
 /// The dot of what is in use, and from its left end to the words "In use" beside it.
 const DOT: f32 = 8.0;
 const WORDS: f32 = 16.0;
-const ORANGE: u32 = 0xff7433;
+pub const ORANGE: u32 = 0xff7433;
 
 pub const SHELL_CLASS: PCWSTR = w!("AudioSwitchShell");
 /// The timer of the shell, and that of the ring, which belongs to the window with the cards.
@@ -324,8 +324,11 @@ impl Cards {
         RECT { left, top: px(place.y) - up, right, bottom: px(place.y + place.height) - up }
     }
 
-    /// Where every row is drawn in the list.
+    /// Where every row is drawn in the list. The Settings page has none of them.
     fn rects(&self, picker: &Picker) -> Vec<RECT> {
+        if picker.in_settings() {
+            return Vec::new();
+        }
         let (width, view) = self.view(picker);
         picker.list.borrow().places(width, view).iter().map(|place| self.rect(picker, place)).collect()
     }
@@ -485,6 +488,11 @@ impl Cards {
         volume(left + beside, y + 35.0, wide - beside);
     }
 
+    /// Whether it is the view with the search and the way to the settings, and not one with a way back.
+    fn is_first(&self, picker: &Picker) -> bool {
+        !picker.in_settings() && picker.list.borrow().picking.is_none()
+    }
+
     /// Everything around the two native controls.
     fn draw(&self, picker: &Picker) {
         unsafe {
@@ -493,16 +501,25 @@ impl Cards {
             let part = update.rcPaint;
             let paint = &picker.paint;
             paint.draw(dc, &part, (part.left, part.top), || {
-                if picker.list.borrow().picking.is_none() {
+                let width = self.view(picker).0;
+                if self.is_first(picker) {
                     paint.icon(solar::SEARCH, 6.0, 9.0, 18.0, paint.soft());
+                    paint.fill(width - TOP, 0.0, TOP, TOP, TOP / 2.0, paint.veil(0.06, 0.08));
+                    paint.icon(solar::GEAR, width - TOP + 9.0, 9.0, 18.0, paint.front());
                     return;
                 }
                 paint.fill(0.0, 0.0, TOP, TOP, TOP / 2.0, paint.veil(0.06, 0.08));
                 paint.icon(solar::BACK, 10.0, 10.0, 16.0, paint.front());
+                if picker.is_back_focused() {
+                    // inside, because the window ends there
+                    paint.outline(&Place { width: TOP, height: TOP, ..Default::default() }, -1.0, TOP / 2.0, paint.front());
+                }
+                if picker.in_settings() {
+                    return;
+                }
                 // nothing can go wrong in the first view, so only this one has the line; it is under the
                 // cards also while the window is higher or lower on its way
                 let height = (self.height.get() - 2 * pixels(EDGE, picker.dpi)) as f32 * 96.0 / picker.dpi as f32;
-                let width = self.view(picker).0;
                 let problem = picker.problem.borrow();
                 let (hint, with) = problem.as_deref().map_or((crate::app::STAYS, paint.soft()), |problem| (problem, paint.front()));
                 paint.text(hint, &self.small, with, 6.0, height - LINE, width - 12.0, LINE);
@@ -564,14 +581,16 @@ impl Look for Cards {
     /// Stands the shell on the bottom edge of the work area, as high as the cards need.
     fn arrange(&self, picker: &Picker) -> bool {
         let px = |v: f32| pixels(v, picker.dpi);
+        let inner = self.shell.width - 2 * px(EDGE);
+        let page = picker.page_height(inner as f32 / self.shell.scale);
         let list = picker.list.borrow();
-        let (cards, picking) = (list.height(picker.room.get()), list.picking);
+        let picking = list.picking;
+        let cards = page.unwrap_or_else(|| list.height(picker.room.get()));
         let above = px(TOP + GAP);
-        let below = if picking.is_some() { px(GAP + LINE) } else { 0 };
+        let below = if picking.is_some() && page.is_none() { px(GAP + LINE) } else { 0 };
         // rounded up, or the last pixel of the cards would have to be scrolled to
         let cards = (cards * self.shell.scale).ceil() as i32;
         let height = (2 * px(EDGE) + above + cards + below).min(self.limit);
-        let inner = self.shell.width - 2 * px(EDGE);
 
         // what was not there before fades in; in another view that is everything
         let name = |row: usize| match &list.rows[row] {
@@ -580,7 +599,8 @@ impl Look for Cards {
             Row::Message(_) => String::new(),
             _ => format!("card {}", list.key(row).unwrap_or_default()),
         };
-        let names: Vec<String> = (0..list.rows.len()).map(name).collect();
+        let rows = if page.is_some() { 0 } else { list.rows.len() };
+        let names: Vec<String> = (0..rows).map(name).collect();
         let first = self.height.get() == 0;
         let (view, before) = self.known.replace((picking, names.clone()));
         let is_new = |row: &usize| !first && (view != picking || !before.contains(&names[*row]));
@@ -596,16 +616,19 @@ impl Look for Cards {
             stage.change(now);
         }
         self.fresh.replace(fresh);
+        if page.is_some() {
+            self.highlight.set(None);
+        }
         let resized = self.height.replace(height) != height;
         if resized {
             stage.grow(height as f32, now);
         }
         drop(stage);
         // right of the search icon, or of the way back
-        let search = px(if picking.is_some() { TOP + 10.0 } else { 34.0 });
+        let (search, end) = if self.is_first(picker) { (px(34.0), inner - px(TOP + GAP)) } else { (px(TOP + 10.0), inner) };
         let list_height = height - 2 * px(EDGE) - above - below;
         for (window, x, y, width, height) in
-            [(picker.edit, search, px(8.0), inner - search, px(20.0)), (picker.rows, 0, above, inner, list_height)]
+            [(picker.edit, search, px(8.0), end - search, px(20.0)), (picker.rows, 0, above, inner, list_height)]
         {
             let _ = unsafe { SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) };
         }
@@ -703,6 +726,9 @@ impl Look for Cards {
     }
 
     fn hint(&self, picker: &Picker) -> (String, HFONT) {
+        if picker.in_settings() {
+            return ("Settings".into(), *self.strong);
+        }
         match picker.list.borrow().app() {
             Some(app) => (app.name.clone(), *self.strong),
             None => ("Search".into(), *picker.font),
@@ -711,8 +737,12 @@ impl Look for Cards {
 
     fn press(&self, picker: &Picker, l: LPARAM) -> Option<Press> {
         let ((x, y), size) = (point(l), pixels(TOP, picker.dpi));
-        let is_back = picker.list.borrow().picking.is_some() && (0..size).contains(&x) && (0..size).contains(&y);
-        is_back.then_some(Press::Back)
+        let (left, press) = if self.is_first(picker) {
+            (self.shell.width - 2 * pixels(EDGE, picker.dpi) - size, Press::Settings)
+        } else {
+            (0, Press::Back)
+        };
+        ((left..left + size).contains(&x) && (0..size).contains(&y)).then_some(press)
     }
 
     fn message(&self, picker: &Picker, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {

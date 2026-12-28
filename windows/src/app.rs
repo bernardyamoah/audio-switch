@@ -2,10 +2,13 @@
 //! keys and clicks, and the brush. How it looks and where it stands is in cards.rs and classic.rs.
 use crate::cards::{self, Cards, SHELL_CLASS, shell_proc};
 use crate::classic::{self, Classic};
+use crate::page::Page;
+use crate::settings::{Control, Shortcut, TAKEN, UNSAVED};
 use crate::sound::{self, Sound};
 use crate::update::{self, Version};
-use crate::{Greeting, Icon, List, Row, Segment, Step, greeting, is_inside, segments, solar};
+use crate::{Device, Greeting, Icon, List, Place, Row, Segment, Step, greeting, is_inside, segments, solar};
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,11 +36,14 @@ const LIST: usize = 2;
 /// A control's name, for older screen readers and then for UI Automation, which Narrator uses.
 const NAME: [GUID; 2] = [PROPID_ACC_NAME, Name_Property_GUID];
 
-struct App {
+pub struct App {
     window: HWND,
     /// Explorer sends this when it starts again and has lost every tray icon.
     taskbar: u32,
-    hotkey: bool,
+    /// The keys the person chose, if any.
+    pub shortcut: Cell<Option<Shortcut>>,
+    /// Those that Windows gave us, and under which number. None while another program has them.
+    held: Cell<Option<(Shortcut, i32)>>,
     icon: Cell<HICON>,
     light: Cell<bool>,
     /// Whether the apps are being read.
@@ -46,8 +52,8 @@ struct App {
     reading_icons: Cell<bool>,
     /// How many there were last time.
     apps: Cell<usize>,
-    /// From the choice in the menu until its answer is shown.
-    checking: Cell<bool>,
+    /// From the choice in the menu or on the Settings page until its answer is shown.
+    pub checking: Cell<bool>,
     /// Started with --classic, which shows that design without storing it. The tests use it.
     classic: Cell<bool>,
     /// A menu or a message that an answer has to wait for is open.
@@ -61,6 +67,10 @@ static FOUND: Found<Vec<crate::App>> = Mutex::new(None);
 static FOUND_ICONS: Found<Vec<(String, Icon)>> = Mutex::new(None);
 static FOUND_UPDATE: Found<Option<Version>> = Mutex::new(None);
 
+fn take<T>(found: &Found<T>) -> Option<(Arc<AtomicBool>, T)> {
+    found.lock().ok()?.take()
+}
+
 thread_local! {
     static APP: Cell<Option<&'static App>> = const { Cell::new(None) };
     static PICKER: RefCell<Option<Rc<Picker>>> = const { RefCell::new(None) };
@@ -69,6 +79,10 @@ thread_local! {
 // a copy, so the window can be closed while one of its own messages is handled
 pub fn picker() -> Option<Rc<Picker>> {
     PICKER.with_borrow(Clone::clone)
+}
+
+pub fn app() -> Option<&'static App> {
+    APP.get()
 }
 
 fn say(text: &str) {
@@ -80,18 +94,18 @@ fn ask(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
 }
 
 /// Whether to start with Windows. None if the question could not be shown; closing it is a no.
-fn offer_start(hotkey: bool) -> Option<bool> {
+fn offer_start(keys: Option<String>) -> Option<bool> {
+    let content = HSTRING::from(match keys {
+        Some(keys) => format!("Then {keys} works after every restart."),
+        None => "Then its icon is there after every restart.".into(),
+    });
     let buttons = [(IDYES, w!("Yes")), (IDNO, w!("Not now"))].map(|(id, text)| TASKDIALOG_BUTTON { nButtonID: id.0, pszButtonText: text });
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
         pszWindowTitle: w!("Audio Switch"),
         pszMainInstruction: w!("Start Audio Switch with Windows?"),
-        pszContent: if hotkey {
-            w!("Then Ctrl + Alt + O works after every restart.")
-        } else {
-            w!("Then its icon is there after every restart.")
-        },
+        pszContent: PCWSTR(content.as_ptr()),
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
         // a Return held too long as the file was opened must not change what starts with Windows
@@ -125,7 +139,7 @@ pub fn run() {
                         app.greet();
                     }
                     if IsWindow(Some(app.window)).as_bool() {
-                        open(app);
+                        open(app, false);
                     } else {
                         // quit from the menu meanwhile; again, in case the question took the message for that
                         PostQuitMessage(0);
@@ -163,10 +177,12 @@ fn start() -> Result<&'static App> {
             CreateWindowExW(WS_EX_TOOLWINDOW, TRAY_CLASS, w!("Audio Switch"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
         let light = is_light(w!("SystemUsesLightTheme"));
         // lives as long as the program
+        let shortcut = Shortcut::read(read_number(OWN, SHORTCUT));
         let app: &'static App = Box::leak(Box::new(App {
             window,
             taskbar: RegisterWindowMessageW(w!("TaskbarCreated")),
-            hotkey: RegisterHotKey(Some(window), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'O' as u32).is_ok(),
+            shortcut: Cell::new(shortcut),
+            held: Cell::new(shortcut.filter(|keys| register(window, 1, *keys)).map(|keys| (keys, 1))),
             icon: Cell::new(tray_icon(light)),
             light: Cell::new(light),
             reading: Cell::new(false),
@@ -178,15 +194,20 @@ fn start() -> Result<&'static App> {
         }));
         APP.set(Some(app));
         app.add_icon();
-        if !app.hotkey {
+        if let Some(keys) = shortcut.filter(|_| app.held.get().is_none()) {
             let mut data = app.tray_data(NIF_INFO);
             copy(&mut data.szInfoTitle, "Audio Switch");
-            copy(&mut data.szInfo, "Another program already uses Ctrl + Alt + O. Click the Audio Switch icon here to open it instead.");
+            let text = format!("Another program already uses {}. Click the Audio Switch icon here to open it instead.", keys.title());
+            copy(&mut data.szInfo, &text);
             data.dwInfoFlags = NIIF_WARNING;
             let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
         Ok(app)
     }
+}
+
+fn register(window: HWND, id: i32, keys: Shortcut) -> bool {
+    unsafe { RegisterHotKey(Some(window), id, HOT_KEY_MODIFIERS(keys.mods) | MOD_NOREPEAT, keys.vk) }.is_ok()
 }
 
 fn copy(to: &mut [u16], text: &str) {
@@ -205,9 +226,36 @@ impl App {
             hIcon: self.icon.get(),
             ..Default::default()
         };
-        copy(&mut data.szTip, "Audio Switch");
+        copy(&mut data.szTip, &self.held_keys().map_or("Audio Switch".into(), |keys| format!("Audio Switch ({keys})")));
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         data
+    }
+
+    /// The keys that work now, to show in a text.
+    pub fn held_keys(&self) -> Option<String> {
+        self.held.get().map(|(keys, _)| keys.title())
+    }
+
+    /// Takes new keys, or none. The old ones are given back only once Windows has given out the new ones.
+    pub fn change_keys(&self, new: Option<Shortcut>) -> std::result::Result<(), String> {
+        let old = self.held.get();
+        // Windows does not give the same ones out twice, not even to the same program
+        if new != old.map(|(keys, _)| keys) {
+            let id = if matches!(old, Some((_, 1))) { 2 } else { 1 };
+            if let Some(keys) = new
+                && !register(self.window, id, keys)
+            {
+                // beside other keys, which may still work, it has to say which
+                return Err(if self.shortcut.get() == new { TAKEN.into() } else { format!("{} is taken", keys.title()) });
+            }
+            self.held.set(new.map(|keys| (keys, id)));
+            if let Some((_, id)) = old {
+                let _ = unsafe { UnregisterHotKey(Some(self.window), id) };
+            }
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.tray_data(NIF_TIP | NIF_SHOWTIP)) };
+        }
+        self.shortcut.set(new);
+        save_shortcut(new).map_err(|_| UNSAVED.into())
     }
 
     fn add_icon(&self) {
@@ -264,14 +312,33 @@ impl App {
         std::thread::Builder::new().spawn(run).is_ok()
     }
 
-    fn is_classic(&self) -> bool {
+    pub fn is_classic(&self) -> bool {
         self.classic.get() || is_classic()
+    }
+
+    /// For the next time the window opens.
+    pub fn choose_design(&self, classic: bool) -> Result<()> {
+        set_classic(classic)?;
+        self.classic.set(false);
+        Ok(())
     }
 
     fn check_for_updates(&self) {
         if !self.checking.replace(true) && !self.read(&FOUND_UPDATE, UPDATE, &Arc::default(), |_| update::newest()) {
             self.tell_update(None);
         }
+    }
+
+    /// The same for the Settings page, which shows the answer itself. False if there can be no check.
+    pub fn check_for_page(&self, closed: &Arc<AtomicBool>) -> bool {
+        // one that the menu or an earlier page began counts too, and its answer may already wait
+        if self.checking.replace(true) {
+            self.show_answer();
+            return true;
+        }
+        let can = self.read(&FOUND_UPDATE, UPDATE, closed, |_| update::newest());
+        self.checking.set(can);
+        can
     }
 
     /// While a menu or message of ours is open, the answer to a check waits for it to close.
@@ -291,13 +358,13 @@ impl App {
             Greeting::Nothing => {}
             Greeting::Move => self.tell_to_move(),
             Greeting::Ask => {
-                let answer = self.hold_answer(|| offer_start(self.hotkey));
+                let answer = self.hold_answer(|| offer_start(self.held_keys()));
                 // to quit is no answer
                 if !unsafe { IsWindow(Some(self.window)) }.as_bool() {
                     return;
                 }
                 match answer {
-                    Some(true) => choose_start(true),
+                    Some(true) => tell_start(choose_start(true)),
                     Some(false) => remember_asked(),
                     None => {}
                 }
@@ -312,7 +379,7 @@ impl App {
     }
 
     /// Does nothing if there is none, or if it still has to wait.
-    fn show_answer(&self) {
+    pub fn show_answer(&self) {
         let _ = unsafe { PostMessageW(Some(self.window), UPDATE, WPARAM(0), LPARAM(0)) };
     }
 
@@ -326,12 +393,7 @@ impl App {
                 let text = format!("Audio Switch {newest} is available\n\nYou have {own}. Open the download page?");
                 // a Return held too long in the window must not open the page
                 if ask(&text, MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION) == IDYES {
-                    let page = HSTRING::from(update::PAGE);
-                    let opened = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
-                    // the numbers up to 32 are errors
-                    if opened.0 as usize <= 32 {
-                        say(&format!("Could not open the download page. It is at {}", update::PAGE));
-                    }
+                    open_download();
                 }
             }
             Some(_) => {
@@ -344,8 +406,10 @@ impl App {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let starts = starts_with_windows();
-            let open_text = if self.hotkey { w!("Open\tCtrl+Alt+O") } else { w!("Open") };
-            let _ = AppendMenuW(menu, MF_STRING, 1, open_text);
+            let open_text = HSTRING::from(self.held.get().map_or("Open".into(), |(keys, _)| format!("Open\t{}", keys.menu())));
+            let _ = AppendMenuW(menu, MF_STRING, 1, &open_text);
+            let _ = AppendMenuW(menu, MF_STRING, 7, w!("Settings\u{2026}\tCtrl+,"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, if starts { MF_CHECKED } else { MF_STRING }, 2, w!("Start with Windows"));
             let (state, check_text) = if self.checking.get() {
                 (MF_GRAYED, w!("Checking for Updates\u{2026}"))
@@ -368,17 +432,25 @@ impl App {
             let picked = self.hold_answer(|| TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, self.window, None).0);
             let _ = DestroyMenu(menu);
             match picked {
-                1 => open(self),
+                1 => open(self, false),
+                7 => open(self, true),
                 2 if !starts && is_temporary() => self.tell_to_move(),
-                2 => choose_start(!starts),
+                2 => tell_start(choose_start(!starts)),
                 3 => drop(DestroyWindow(self.window)),
                 4 => self.check_for_updates(),
-                5 | 6 if set_classic(picked == 6).is_err() => say("Windows did not let Audio Switch save the design."),
-                // for the next time the window opens
-                5 | 6 => self.classic.set(false),
+                5 | 6 if self.choose_design(picked == 6).is_err() => say("Windows did not let Audio Switch save the design."),
                 _ => {}
             }
         }
+    }
+}
+
+pub fn open_download() {
+    let page = HSTRING::from(update::PAGE);
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL) };
+    // the numbers up to 32 are errors
+    if opened.0 as usize <= 32 {
+        say(&format!("Could not open the download page. It is at {}", update::PAGE));
     }
 }
 
@@ -394,7 +466,7 @@ fn start_command() -> Option<Vec<u16>> {
 }
 
 /// Only for this very file, so after moving it the tick is off and can be set again.
-fn starts_with_windows() -> bool {
+pub fn starts_with_windows() -> bool {
     let mut text = [0u16; 1024];
     let mut size = size_of_val(&text) as u32;
     let read =
@@ -403,7 +475,7 @@ fn starts_with_windows() -> bool {
 }
 
 /// Opened inside a zip, the file is only a copy in a folder that Windows empties.
-fn is_temporary() -> bool {
+pub fn is_temporary() -> bool {
     // the real ones, because the path of that folder is often in the old short form
     let real = |path: std::path::PathBuf| path.canonicalize().unwrap_or(path);
     std::env::current_exe().is_ok_and(|file| is_inside(&real(file).to_string_lossy(), &real(std::env::temp_dir()).to_string_lossy()))
@@ -433,18 +505,24 @@ fn set_start_with_windows(on: bool) -> Result<()> {
 }
 
 /// What the person chose, which is also the answer to the question about it.
-fn choose_start(on: bool) {
-    if set_start_with_windows(on).is_err() {
-        say("Windows did not let Audio Switch change whether it starts with Windows.");
-    }
+pub fn choose_start(on: bool) -> Result<()> {
+    let result = set_start_with_windows(on);
     remember_asked();
+    result
 }
 
-/// Our own key. It holds that the question about starting with Windows was answered, and the older design
-/// while that is chosen.
+fn tell_start(result: Result<()>) {
+    if result.is_err() {
+        say("Windows did not let Audio Switch change whether it starts with Windows.");
+    }
+}
+
+/// Our own key. It holds that the question about starting with Windows was answered, the older design while
+/// that is chosen, and the keys that open the window if they are not the standard ones.
 const OWN: PCWSTR = w!("Software\\Audio Switch");
 const ASKED: PCWSTR = w!("Asked");
 const DESIGN: PCWSTR = w!("Design");
+const SHORTCUT: PCWSTR = w!("Shortcut");
 const CLASSIC: PCWSTR = w!("Classic");
 
 fn was_asked() -> bool {
@@ -467,13 +545,25 @@ fn is_classic() -> bool {
 fn set_classic(on: bool) -> Result<()> {
     unsafe {
         if !on {
-            return match RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN, DESIGN) {
-                ERROR_FILE_NOT_FOUND => Ok(()),
-                result => result.ok(),
-            };
+            return forget(DESIGN);
         }
         let size = (CLASSIC.as_wide().len() as u32 + 1) * 2;
         RegSetKeyValueW(HKEY_CURRENT_USER, OWN, DESIGN, REG_SZ.0, Some(CLASSIC.0 as _), size).ok()
+    }
+}
+
+fn save_shortcut(keys: Option<Shortcut>) -> Result<()> {
+    if keys == Some(Shortcut::STANDARD) {
+        return forget(SHORTCUT);
+    }
+    let number = keys.map_or(0, Shortcut::number);
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN, SHORTCUT, REG_DWORD.0, Some(&number as *const u32 as _), 4) }.ok()
+}
+
+fn forget(name: PCWSTR) -> Result<()> {
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN, name) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        result => result.ok(),
     }
 }
 
@@ -487,11 +577,14 @@ pub fn motion_is_off() -> bool {
 }
 
 fn is_light(name: PCWSTR) -> bool {
-    let (mut value, mut size) = (1u32, 4u32);
-    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    read_number(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), name) != Some(0)
+}
+
+fn read_number(key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let (mut value, mut size) = (0u32, 4u32);
     let read =
         unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, Some(&mut value as *mut u32 as _), Some(&mut size)) };
-    read.is_err() || value != 0
+    read.is_ok().then_some(value)
 }
 
 unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -500,14 +593,15 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
     };
     match message {
         TRAY => match l.0 as u32 & 0xffff {
-            NIN_SELECT | NIN_KEYSELECT => open(app),
+            NIN_SELECT | NIN_KEYSELECT => open(app, false),
             WM_CONTEXTMENU => app.menu(w.0 as i16 as i32, (w.0 >> 16) as i16 as i32),
             _ => {}
         },
-        OPEN | WM_HOTKEY => open(app),
+        // the keys it already has are no news to the page that records new ones
+        WM_HOTKEY if picker().is_some_and(|picker| picker.stop_recording()) => {}
+        OPEN | WM_HOTKEY => open(app, false),
         APPS => {
-            let found = FOUND.lock().ok().and_then(|mut found| found.take());
-            if let Some((closed, apps)) = found {
+            if let Some((closed, apps)) = take(&FOUND) {
                 app.reading.set(false);
                 match picker() {
                     Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => {
@@ -522,8 +616,7 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
             }
         }
         ICONS => {
-            let found = FOUND_ICONS.lock().ok().and_then(|mut found| found.take());
-            if let Some((closed, icons)) = found {
+            if let Some((closed, icons)) = take(&FOUND_ICONS) {
                 app.reading_icons.set(false);
                 match picker() {
                     Some(picker) if Arc::ptr_eq(&picker.closed, &closed) => picker.show_icons(icons),
@@ -532,12 +625,18 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
                 }
             }
         }
+        UPDATE if picker().is_some_and(|picker| picker.is_checking()) => {
+            if let (Some((_, newest)), Some(picker)) = (take(&FOUND_UPDATE), picker()) {
+                app.checking.set(false);
+                picker.show_update(newest);
+            }
+        }
         // would take the focus from what is open, and a key meant for that; it sends this again as it closes
         UPDATE if app.busy.get() || picker().is_some() => {}
         UPDATE => {
-            let found = FOUND_UPDATE.lock().ok().and_then(|mut found| found.take());
-            if let Some((_, newest)) = found {
-                app.tell_update(newest);
+            if let Some((closed, newest)) = take(&FOUND_UPDATE) {
+                // asked for on a page that has closed since then
+                if closed.load(Ordering::Relaxed) { app.checking.set(false) } else { app.tell_update(newest) }
             }
         }
         WM_SETTINGCHANGE => {
@@ -553,8 +652,8 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
         WM_DESTROY => unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &app.tray_data(NOTIFY_ICON_DATA_FLAGS(0)));
             let _ = DestroyIcon(app.icon.get());
-            if app.hotkey {
-                let _ = UnregisterHotKey(Some(window), 1);
+            if let Some((_, id)) = app.held.get() {
+                let _ = UnregisterHotKey(Some(window), id);
             }
             PostQuitMessage(0);
         },
@@ -564,18 +663,27 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
     LRESULT(0)
 }
 
-fn open(app: &App) {
+fn open(app: &App, at_settings: bool) {
     if let Some(picker) = picker() {
+        if at_settings {
+            picker.open_settings();
+        }
         let _ = unsafe { SetForegroundWindow(picker.window) };
-    } else if let Err(error) = Picker::open(app) {
+    } else if let Err(error) = Picker::open(app, at_settings) {
         say(&format!("Audio Switch could not open its window. {}", error.message()));
     }
 }
 
-/// What a click in the window, but not on a row, is for.
+/// What a click in the window is for.
+#[derive(Clone, Copy, PartialEq)]
 pub enum Press {
     Back,
     Confirm,
+    Settings,
+    /// Some row of the list.
+    Row,
+    /// Something on the Settings page.
+    Control(Control),
 }
 
 /// What a design decides. Everything else is the same in both.
@@ -586,6 +694,10 @@ pub trait Look {
     fn font_size(&self) -> f32;
     /// Of an app's own icon.
     fn icon_size(&self) -> f32;
+    /// Whether it is the older design, with a list.
+    fn is_list(&self) -> bool {
+        false
+    }
     /// A window behind the one with the controls.
     fn shell(&self) -> Option<HWND> {
         None
@@ -606,6 +718,7 @@ pub trait Look {
     fn step(&self, key: VIRTUAL_KEY) -> Option<Step>;
     /// What the empty search field says.
     fn hint(&self, picker: &Picker) -> (String, HFONT);
+    /// What a click beside the list is for.
     fn press(&self, picker: &Picker, l: LPARAM) -> Option<Press>;
     /// The answer to a message of the window or one of its controls, if the design has its own.
     fn message(&self, picker: &Picker, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT>;
@@ -620,6 +733,8 @@ pub struct Picker {
     names: Option<IAccPropServices>,
     sound: RefCell<Sound>,
     pub list: RefCell<List>,
+    /// The Settings page, while it is in place of the list.
+    pub page: RefCell<Option<Page>>,
     pub look: Box<dyn Look>,
     pub paint: Paint,
     pub back: Owned<HBRUSH>,
@@ -631,22 +746,34 @@ pub struct Picker {
     pub room: Cell<usize>,
     // the pointer may already rest where the window opens; only a moved one picks a row
     pointer: Cell<POINT>,
-    /// The control the mouse button went down on. A click has to end where it began.
-    pressed: Cell<Option<HWND>>,
+    /// What the mouse button went down on. A click has to end where it began.
+    pub pressed: Cell<Option<Press>>,
     /// An input method shows its text over the empty search field.
-    composing: Cell<bool>,
+    pub composing: Cell<bool>,
+    /// Whether the Settings page has hidden the caret. Windows counts how often that was done.
+    pub caret_hidden: Cell<bool>,
+    /// The space bar that pressed Back is still down, and must not type into the search.
+    pub space_down: Cell<bool>,
+    /// When Return pressed Back. A quick second one must not choose the highlighted row.
+    pub left: Cell<Option<Instant>>,
     /// What went wrong, shown under the rows until the next move.
     pub problem: RefCell<Option<String>>,
     /// When the view last changed, when the rows last moved by themselves, and when the apps came in.
-    turned: Cell<Option<Instant>>,
-    grown: Cell<Option<Instant>>,
-    came: Cell<Option<Instant>>,
+    pub turned: Cell<Option<Instant>>,
+    pub grown: Cell<Option<Instant>>,
+    pub came: Cell<Option<Instant>>,
     /// Tells the threads that read for this window to stop.
-    closed: Arc<AtomicBool>,
+    pub closed: Arc<AtomicBool>,
+}
+
+/// Within the time of a double click.
+fn is_recent(when: &Cell<Option<Instant>>) -> bool {
+    let limit = unsafe { GetDoubleClickTime() } as u128;
+    when.get().is_some_and(|when| when.elapsed().as_millis() < limit)
 }
 
 impl Picker {
-    fn open(app: &App) -> Result<()> {
+    fn open(app: &App, at_settings: bool) -> Result<()> {
         unsafe {
             let mut sound = Sound::new()?;
             let list = List::new(sound.devices(), Vec::new());
@@ -663,11 +790,8 @@ impl Picker {
             let instance = instance()?;
             let colours = if app.is_classic() { classic::colours(dark) } else { cards::colours(dark) };
             let paint = Paint::new(dpi as f32, colours, D2D1_ALPHA_MODE_IGNORE)?;
-            let look: Box<dyn Look> = if app.is_classic() {
-                Box::new(Classic::new(&paint, app.hotkey)?)
-            } else {
-                Box::new(Cards::new(app.window, &paint, &area, dpi)?)
-            };
+            let look: Box<dyn Look> =
+                if app.is_classic() { Box::new(Classic::new(&paint)?) } else { Box::new(Cards::new(app.window, &paint, &area, dpi)?) };
             let back = Owned::new(CreateSolidBrush(gdi(paint.back())));
 
             let (extra, list_style) = look.style();
@@ -730,6 +854,7 @@ impl Picker {
                 names: CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER).ok(),
                 sound: RefCell::new(sound),
                 list: RefCell::new(list),
+                page: RefCell::new(None),
                 look,
                 paint,
                 back,
@@ -740,6 +865,9 @@ impl Picker {
                 pointer: Cell::new(pointer),
                 pressed: Cell::new(None),
                 composing: Cell::new(false),
+                caret_hidden: Cell::new(false),
+                space_down: Cell::new(false),
+                left: Cell::new(None),
                 problem: RefCell::new(None),
                 turned: Cell::new(None),
                 grown: Cell::new(None),
@@ -751,6 +879,9 @@ impl Picker {
             let _ = SetWindowSubclass(edit, Some(child_proc), EDIT, 0);
             let _ = SetWindowSubclass(rows, Some(child_proc), LIST, 0);
             picker.look.created(&picker);
+            if at_settings {
+                picker.start_settings();
+            }
             picker.name_controls();
             picker.fill();
             send(edit, WM_SETFONT, picker.font.0 as usize, 0);
@@ -773,13 +904,14 @@ impl Picker {
         }
     }
 
-    fn close(&self) {
+    pub fn close(&self) {
         let _ = unsafe { DestroyWindow(self.window) };
     }
 
-    fn name_controls(&self) {
+    pub fn name_controls(&self) {
         let Some(names) = &self.names else { return };
         let (search, rows) = match self.list.borrow().app() {
+            _ if self.in_settings() => ("Settings".into(), "Settings".into()),
             Some(app) => (format!("Search speakers for {}", app.name), format!("Speakers for {}", app.name)),
             None => ("Search sound devices".into(), "Sound devices".into()),
         };
@@ -796,14 +928,15 @@ impl Picker {
         let top = send(self.rows, LB_GETTOPINDEX, 0, 0);
         self.room.set(apps.len());
         self.list.borrow_mut().change(|list| list.apps = apps);
-        let moved = self.fill();
-        send(self.rows, LB_SETTOPINDEX, top as usize, 0);
         let now = Some(Instant::now());
         self.came.set(now);
+        self.show_page_apps();
+        let moved = self.fill();
+        send(self.rows, LB_SETTOPINDEX, top as usize, 0);
         if moved {
             self.grown.set(now);
         }
-        if self.list.borrow().chosen != chosen {
+        if self.list.borrow().chosen != chosen && !self.in_settings() {
             self.announce();
         }
     }
@@ -821,22 +954,27 @@ impl Picker {
     /// Whether a click may have been meant for what was there a moment ago, such as the second
     /// half of a double click, or for the program below while the rows cannot be seen yet. An app's
     /// row may itself be what is new there.
-    fn too_soon(&self, on_app: bool) -> bool {
-        let limit = unsafe { GetDoubleClickTime() } as u128;
-        let recent = |when: &Cell<Option<Instant>>| when.get().is_some_and(|when| when.elapsed().as_millis() < limit);
-        !self.look.is_seen() || recent(&self.turned) || recent(&self.grown) || on_app && recent(&self.came)
+    pub fn too_soon(&self, on_app: bool) -> bool {
+        !self.look.is_seen() || is_recent(&self.turned) || is_recent(&self.grown) || on_app && is_recent(&self.came)
     }
 
     /// Puts every row into the native list, and says whether the rows moved for that.
-    fn fill(&self) -> bool {
+    pub fn fill(&self) -> bool {
         let moved = self.look.arrange(self);
         send(self.rows, WM_SETREDRAW, 0, 0);
         send(self.rows, LB_RESETCONTENT, 0, 0);
-        let count = self.list.borrow().rows.len();
-        for row in 0..count {
-            send(self.rows, LB_ADDSTRING, 0, self.label(row).as_ptr() as isize);
+        let labels = self.page_labels().unwrap_or_else(|| {
+            let list = self.list.borrow();
+            (0..list.rows.len()).map(|row| list.label(row).into()).collect()
+        });
+        for label in &labels {
+            send(self.rows, LB_ADDSTRING, 0, label.as_ptr() as isize);
         }
-        self.show_chosen(false, true);
+        if self.in_settings() {
+            self.show_focus(false)
+        } else {
+            self.show_chosen(false, true)
+        }
         send(self.rows, WM_SETREDRAW, 1, 0);
         let _ = unsafe { InvalidateRect(Some(self.rows), None, true) };
         if moved {
@@ -860,13 +998,16 @@ impl Picker {
     }
 
     // the search field keeps the focus, so a screen reader has to be told
-    fn announce(&self) {
+    pub fn announce(&self) {
+        if self.in_settings() {
+            return self.speak("Settings");
+        }
         // with no device to choose, the first row says why
         let chosen = self.list.borrow().chosen.unwrap_or(0);
         self.speak(&self.label(chosen).to_string());
     }
 
-    fn speak(&self, text: &str) {
+    pub fn speak(&self, text: &str) {
         let text = BSTR::from(text);
         unsafe {
             if UiaClientsAreListening().as_bool()
@@ -900,7 +1041,7 @@ impl Picker {
         self.announce();
     }
 
-    fn redraw_search(&self) {
+    pub fn redraw_search(&self) {
         let _ = unsafe { InvalidateRect(Some(self.edit), None, true) };
     }
 
@@ -911,8 +1052,8 @@ impl Picker {
                 return;
             }
             let (hint, font) = self.look.hint(self);
-            // the name of an app is no mere hint
-            let with = if font == *self.font { self.paint.soft() } else { self.paint.front() };
+            // the name of an app or of the page is no mere hint
+            let with = if font == *self.font && !self.in_settings() { self.paint.soft() } else { self.paint.front() };
             let mut hint: Vec<u16> = hint.encode_utf16().collect();
             let mut place = RECT::default();
             send(self.edit, EM_GETRECT, 0, &mut place as *mut RECT as isize);
@@ -937,6 +1078,15 @@ impl Picker {
         drop(sound);
         let old = self.list.borrow().devices.clone();
         if new == old {
+            return;
+        }
+        if self.in_settings() {
+            // it shows only the names of the speakers
+            let before = self.page_labels();
+            self.list.borrow_mut().change(|list| list.devices = new);
+            if self.page_labels() != before {
+                self.fill();
+            }
             return;
         }
         if !new.iter().map(|d| &d.id).eq(old.iter().map(|d| &d.id)) {
@@ -1003,6 +1153,9 @@ impl Picker {
         if self.pointer.replace(pointer) == pointer {
             return;
         }
+        if self.in_settings() {
+            return;
+        }
         let Some(row) = self.row_at(l) else { return };
         let before = self.list.borrow_mut().chosen.replace(row);
         if before != Some(row) {
@@ -1030,8 +1183,8 @@ impl Picker {
                 Some(step) => self.step(step),
                 None => return false,
             },
-            VK_TAB => self.step(if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 { Step::Previous } else { Step::Next }),
-            VK_RETURN if !held => self.confirm(),
+            VK_TAB => self.step(if pressed_with(VK_SHIFT) { Step::Previous } else { Step::Next }),
+            VK_RETURN if !held && !is_recent(&self.left) => self.confirm(),
             VK_RETURN => {}
             VK_ESCAPE | VK_BACK if self.list.borrow().search.is_empty() && self.list.borrow().picking.is_some() => {
                 // a key still held down was for the search it has just emptied
@@ -1039,10 +1192,16 @@ impl Picker {
                     self.pick(None);
                 }
             }
-            VK_ESCAPE if self.list.borrow().search.is_empty() => self.close(),
+            VK_ESCAPE if self.list.borrow().search.is_empty() => {
+                // the same, or it was for the way back from the settings
+                if !held {
+                    self.close();
+                }
+            }
             VK_ESCAPE => {
                 let _ = unsafe { SetWindowTextW(self.edit, None) };
             }
+            VK_OEM_COMMA if pressed_with(VK_CONTROL) && !pressed_with(VK_MENU) && !pressed_with(VK_SHIFT) => self.open_settings(),
             _ => return false,
         }
         true
@@ -1061,23 +1220,8 @@ impl Picker {
         if view.is_some() {
             self.pick(view);
         } else if let Some(app) = app {
-            let result = sound::assign(&app, device.as_ref().map(|d| d.id.as_str()));
-            if result.is_ok() {
-                return self.close();
-            }
-            let (id, name) = device.map_or((None, "Default".into()), |d| (Some(d.id), d.name));
-            let now = sound::output(&app);
-            let problem = if now.as_ref() == Some(&id) {
-                format!("Only part of the sound switched to {name}.")
-            } else {
-                format!("Could not switch to {name}.")
-            };
-            if let Some(now) = now {
-                self.list
-                    .borrow_mut()
-                    .change(|list| list.apps.iter_mut().filter(|a| a.key == app.key).for_each(|a| a.output = now.clone()));
-                self.fill();
-            }
+            let Some(problem) = self.assign(&app, device) else { return self.close() };
+            self.fill();
             self.speak(&problem);
             self.problem.replace(Some(problem));
             let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
@@ -1087,6 +1231,22 @@ impl Picker {
                 say(&format!("Could not switch to {}. Check that it is still connected, then try again.", device.name));
             }
         }
+    }
+
+    /// Gives an app its own speaker, or with none the default, and says what went wrong with that.
+    pub fn assign(&self, app: &crate::App, device: Option<Device>) -> Option<String> {
+        let (id, name) = device.map_or((None, "Default".into()), |d| (Some(d.id), d.name));
+        let failed = sound::assign(app, id.as_deref()).is_err();
+        let now = if failed { sound::output(app) } else { Some(id.clone()) };
+        let problem = if now.as_ref() == Some(&id) {
+            format!("Only part of the sound switched to {name}.")
+        } else {
+            format!("Could not switch to {name}.")
+        };
+        if let Some(now) = now {
+            self.list.borrow_mut().change(|list| list.apps.iter_mut().filter(|a| a.key == app.key).for_each(|a| a.output = now.clone()));
+        }
+        failed.then_some(problem)
     }
 
     /// Goes to the speakers for an app, or with none back to the first view.
@@ -1102,6 +1262,11 @@ impl Picker {
         let chosen = self.list.borrow().chosen.unwrap_or(0);
         self.speak(&format!("{view}{}", self.label(chosen)));
     }
+}
+
+/// Whether a key such as Shift is down along with the one just pressed.
+pub fn pressed_with(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0 as i32) < 0 }
 }
 
 /// Windows moves some sound at once and leaves the rest to the app, and does not say which.
@@ -1152,7 +1317,7 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
     let close_soon = || {
         let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     };
-    if let Some(result) = picker.look.message(&picker, window, message, w, l) {
+    if let Some(result) = picker.page_message(window, message, w, l).or_else(|| picker.look.message(&picker, window, message, w, l)) {
         return result;
     }
     match message {
@@ -1165,20 +1330,24 @@ unsafe extern "system" fn picker_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_DPICHANGED if w.0 as u32 & 0xffff != picker.dpi => close_soon(),
         WM_DPICHANGED => {}
         WM_TIMER => picker.refresh(),
-        WM_CTLCOLOREDIT => unsafe {
+        // the search field, and the second one while it cannot be typed in
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => unsafe {
             let dc = HDC(w.0 as _);
             SetTextColor(dc, gdi(picker.paint.front()));
             SetBkColor(dc, gdi(picker.paint.back()));
             return LRESULT(picker.back.0 as isize);
         },
         WM_COMMAND if l.0 == picker.edit.0 as isize && (w.0 >> 16) as u32 == EN_CHANGE => picker.search(),
-        WM_LBUTTONDOWN => picker.pressed.set(picker.press_at(l).map(|_| window)),
+        WM_LBUTTONDOWN => picker.pressed.set(picker.press_at(l)),
         WM_LBUTTONUP => {
-            if picker.pressed.take() == Some(window) {
-                match picker.press_at(l) {
+            let press = picker.press_at(l);
+            if picker.pressed.take() == press {
+                match press {
+                    Some(Press::Back) if picker.in_settings() => picker.leave_settings(),
                     Some(Press::Back) => picker.pick(None),
                     Some(Press::Confirm) => picker.confirm(),
-                    None => {}
+                    Some(Press::Settings) => picker.open_settings(),
+                    _ => {}
                 }
             }
         }
@@ -1210,13 +1379,15 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
         let _ = unsafe { RemoveWindowSubclass(window, Some(child_proc), id) };
     }
     if let Some(picker) = picker() {
-        if let Some(result) = picker.look.message(&picker, window, message, w, l) {
+        if let Some(result) = picker.page_message(window, message, w, l).or_else(|| picker.look.message(&picker, window, message, w, l)) {
             return result;
         }
         match (id, message) {
             (EDIT, WM_KEYDOWN) if picker.key(w.0 as u16, l) => return LRESULT(0),
             // the characters of Tab, Return and Esc, which would only beep
             (EDIT, WM_CHAR) if matches!(w.0, 9 | 13 | 27) => return LRESULT(0),
+            (EDIT, WM_CHAR) if w.0 == 32 && picker.space_down.get() => return LRESULT(0),
+            (EDIT, WM_KEYUP) if w.0 == 32 => picker.space_down.set(false),
             (EDIT, WM_PAINT) => {
                 let result = unsafe { DefSubclassProc(window, message, w, l) };
                 picker.draw_hint();
@@ -1227,7 +1398,12 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
                 picker.redraw_search();
             }
             // the control may draw its line again without a WM_PAINT
-            (EDIT, WM_SETFOCUS) => picker.redraw_search(),
+            (EDIT, WM_SETFOCUS) => {
+                picker.redraw_search();
+                let result = unsafe { DefSubclassProc(window, message, w, l) };
+                picker.hide_caret();
+                return result;
+            }
             (LIST, WM_MOUSEMOVE) => {
                 picker.hover(l);
                 return LRESULT(0);
@@ -1235,11 +1411,11 @@ unsafe extern "system" fn child_proc(window: HWND, message: u32, w: WPARAM, l: L
             // the native list would take the focus from the search field
             (LIST, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) => {
                 let on_app = picker.row_at(l).is_some_and(|row| picker.list.borrow().is_app(row));
-                picker.pressed.set((!picker.too_soon(on_app)).then_some(window));
+                picker.pressed.set((!picker.too_soon(on_app)).then_some(Press::Row));
                 return LRESULT(0);
             }
             (LIST, WM_LBUTTONUP) => {
-                if picker.pressed.take() == Some(window)
+                if picker.pressed.take() == Some(Press::Row)
                     && let Some(row) = picker.row_at(l)
                     && !picker.too_soon(picker.list.borrow().is_app(row))
                 {
@@ -1290,6 +1466,10 @@ pub fn at(x: f32, y: f32) -> D2D1_ELLIPSE {
     let mut shape = D2D1_ELLIPSE::default();
     (shape.point.X, shape.point.Y) = (x, y);
     shape
+}
+
+fn rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + width, bottom: y + height }, radiusX: radius, radiusY: radius }
 }
 
 impl Paint {
@@ -1390,11 +1570,47 @@ impl Paint {
     }
 
     pub fn fill(&self, x: f32, y: f32, width: f32, height: f32, radius: f32, with: Colour) {
-        let rect = D2D_RECT_F { left: x, top: y, right: x + width, bottom: y + height };
+        self.colour(with);
+        unsafe { self.target.FillRoundedRectangle(&rounded(x, y, width, height, radius), &self.brush) };
+    }
+
+    /// A line 2 wide around a place, that far outside of it.
+    pub fn outline(&self, place: &Place, far: f32, radius: f32, with: Colour) {
+        let Place { x, y, width, height } = *place;
+        self.colour(with);
+        let shape = rounded(x - far, y - far, width + 2.0 * far, height + 2.0 * far, radius + far);
+        unsafe { self.target.DrawRoundedRectangle(&shape, &self.brush, 2.0, None) };
+    }
+
+    /// Draws only what falls inside a place with round corners.
+    pub fn within_round(&self, x: f32, y: f32, width: f32, height: f32, radius: f32, content: impl FnOnce()) {
         unsafe {
-            self.brush.SetColor(&colour(with));
-            self.target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, &self.brush);
+            let shape = rounded(x, y, width, height, radius);
+            let Ok(mask) = self.factory.CreateRoundedRectangleGeometry(&shape) else { return };
+            let Ok(layer) = self.target.CreateLayer(None) else { return };
+            let mut about = D2D1_LAYER_PARAMETERS {
+                contentBounds: shape.rect,
+                geometricMask: ManuallyDrop::new(Some(mask.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                opacity: 1.0,
+                ..Default::default()
+            };
+            // the default would make the mask nothing; its type is in a crate this one does not depend on
+            (about.maskTransform.M11, about.maskTransform.M22) = (1.0, 1.0);
+            self.target.PushLayer(&about, &layer);
+            content();
+            self.target.PopLayer();
+            ManuallyDrop::drop(&mut about.geometricMask);
         }
+    }
+
+    /// How wide a text is on one line.
+    pub fn width(&self, text: &str, format: &IDWriteTextFormat) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut size = DWRITE_TEXT_METRICS::default();
+        let measured =
+            unsafe { self.write.CreateTextLayout(&text, format, 10_000.0, 100.0).and_then(|layout| layout.GetMetrics(&mut size)) };
+        if measured.is_ok() { size.widthIncludingTrailingWhitespace } else { 0.0 }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,42 +1652,52 @@ impl Paint {
         let scale = size / 24.0;
         // a small one would be too faint with the thin line
         let wide = if size < 20.0 { 1.9 } else { 1.5 };
-        let point = |a: f32, b: f32| at(x + a * scale, y + b * scale).point;
         for (line, solid) in icon.split('|').zip([1.0, 0.5]) {
-            let draw = || -> Result<()> {
-                unsafe {
-                    let shape = self.factory.CreatePathGeometry()?;
-                    let sink = shape.Open()?;
-                    let mut drawing = false;
-                    for segment in segments(line) {
-                        match segment {
-                            Segment::Move(a, b) => {
-                                if drawing {
-                                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                                }
-                                sink.BeginFigure(point(a, b), D2D1_FIGURE_BEGIN_HOLLOW);
-                                drawing = true;
-                            }
-                            Segment::Line(a, b) => sink.AddLine(point(a, b)),
-                            Segment::Curve([a, b, c, d, e, f]) => {
-                                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(a, b), point2: point(c, d), point3: point(e, f) })
-                            }
-                            Segment::Close => {
-                                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                                drawing = false;
-                            }
+            if let Ok(shape) = self.shape(line, x, y, scale) {
+                self.colour((with.0, with.1 * solid));
+                unsafe { self.target.DrawGeometry(&shape, &self.brush, wide * scale, &self.round) };
+            }
+        }
+    }
+
+    /// Fills the lines of a shape, made so many times as large.
+    pub fn solid(&self, line: &str, x: f32, y: f32, scale: f32, with: Colour) {
+        if let Ok(shape) = self.shape(line, x, y, scale) {
+            self.colour(with);
+            unsafe { self.target.FillGeometry(&shape, &self.brush, None) };
+        }
+    }
+
+    fn shape(&self, line: &str, x: f32, y: f32, scale: f32) -> Result<ID2D1PathGeometry> {
+        let point = |a: f32, b: f32| at(x + a * scale, y + b * scale).point;
+        unsafe {
+            let shape = self.factory.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            let mut drawing = false;
+            for segment in segments(line) {
+                match segment {
+                    Segment::Move(a, b) => {
+                        if drawing {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
                         }
+                        sink.BeginFigure(point(a, b), D2D1_FIGURE_BEGIN_FILLED);
+                        drawing = true;
                     }
-                    if drawing {
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    Segment::Line(a, b) => sink.AddLine(point(a, b)),
+                    Segment::Curve([a, b, c, d, e, f]) => {
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: point(a, b), point2: point(c, d), point3: point(e, f) })
                     }
-                    sink.Close()?;
-                    self.colour((with.0, with.1 * solid));
-                    self.target.DrawGeometry(&shape, &self.brush, wide * scale, &self.round);
-                    Ok(())
+                    Segment::Close => {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        drawing = false;
+                    }
                 }
-            };
-            let _ = draw();
+            }
+            if drawing {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close()?;
+            Ok(shape)
         }
     }
 }

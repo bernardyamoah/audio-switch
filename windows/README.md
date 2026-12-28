@@ -1,6 +1,6 @@
 # Audio Switch for Windows
 
-A small window at the bottom of the screen to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
+A small window at the bottom of the screen to pick the sound output or microphone, for the whole computer or for one app, opened with Ctrl + Alt + O or keys you choose. It is one small file with nothing to install. While its window is closed it only waits for the hotkey.
 
 ## Run
 
@@ -10,13 +10,15 @@ Windows may warn you the first time, because the file is not signed. Choose More
 
 - The arrow keys or Tab move (in the Classic design Up, Down or Tab), Return switches, Esc clears the search or closes. Shift or Ctrl with Left or Right is for the text you type.
 - The first output not in use is already highlighted, so the hotkey and then Return swaps between two.
-- Click the icon to open the window. Right-click it to start Audio Switch with Windows, to check for updates, or to quit.
-- Prefer the look of version 1.2, a list in the middle of the screen? Right-click the icon and choose Design, then Classic. It counts from the next time the window opens, and New brings the cards back.
-- It asks about starting with Windows only once. You can change that at any time in the icon's menu, and if you move the file, tick Start with Windows again.
+- Click the icon to open the window. Right-click it for the settings, to start Audio Switch with Windows, to check for updates, or to quit.
+- The gear, or Ctrl + , while the window is open, leads to the settings: the shortcut, Start with Windows, the design, updates, and a Reset for each open app with its own speaker. Tab or Up and Down move there, Space or Return presses, and Esc goes back.
+- To change the shortcut, press it in the settings and then the new keys, with Ctrl or Alt among them. Esc cancels, and Delete turns it off.
+- Prefer the look of version 1.2, a list in the middle of the screen? Choose Classic in the settings, or under Design in the icon's menu. It counts from the next time the window opens, and New brings the cards back.
+- It asks about starting with Windows only once. You can change that at any time in the settings or the icon's menu, and if you move the file, tick Start with Windows again.
 
-If another program already uses Ctrl + Alt + O, Audio Switch tells you, and you can still open it from the icon. On keyboards where AltGr + O types a letter, such as Polish, Audio Switch takes that key while it runs.
+If another program already uses the shortcut, Audio Switch tells you. You can still open it from the icon, and choose other keys in the settings. While you choose, keys that another program has go to that program and not to Audio Switch. Windows treats AltGr as Ctrl + Alt, so where AltGr with the key of the shortcut types a letter, such as AltGr + O on a Polish keyboard, Audio Switch takes that letter while it runs. A shortcut with only one of Ctrl and Alt avoids that.
 
-It goes online only when you choose Check for Updates… in the icon's menu. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only things it saves are the Start with Windows setting, that you have answered the question about it, and the Classic design if you choose it. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file. What is left is one small registry key, which this command removes:
+It goes online only when you choose Check for Updates… in the icon's menu or press Check in the settings. Then it asks GitHub for the newest version, and if there is a newer one it offers to open the download page. It installs nothing by itself, and it keeps no log. The only things it saves are the Start with Windows setting, that you have answered the question about it, the Classic design if you choose it, and the shortcut if you change it. To remove it, set your apps back to Default (see below), untick Start with Windows, quit, and delete the file. What is left is one small registry key, which this command removes:
 
 ```
 reg delete "HKCU\Software\Audio Switch" /f
@@ -63,6 +65,7 @@ It was written without a Windows computer. These need a try on a real one:
 - two apps playing on two speakers at the same time
 - a program that runs from a network drive
 - unplugging a device while the window is open
+- shortcuts with AltGr, and on keyboards for other languages
 - screens with different scaling, and how smoothly the window moves on them
 - typing with an input method, such as Japanese
 - Narrator

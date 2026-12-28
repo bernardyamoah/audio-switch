@@ -2,7 +2,7 @@
 //! below that says what Return does. Laid out as the Mac's was. Nothing in it moves.
 //! To take it out, delete this file and what names it in app.rs.
 use crate::app::{Colour, Colours, Look, Paint, Picker, Press, pixels, point, send};
-use crate::{List, RETURN, Row, Side, Step, solar};
+use crate::{List, Place, RETURN, Row, Side, Step, solar};
 use std::cell::Cell;
 use windows::Win32::{
     Foundation::*,
@@ -32,22 +32,23 @@ pub struct Classic {
     detail: IDWriteTextFormat,
     small: IDWriteTextFormat,
     bold: IDWriteTextFormat,
-    hotkey: bool,
     /// Windows 10 gives the window no edge of its own.
     edged: Cell<bool>,
+    /// Where what Return does begins in the bar, and right of it the way to the settings or back.
     action_left: Cell<f32>,
+    settings_left: Cell<f32>,
 }
 
 impl Classic {
-    pub fn new(paint: &Paint, hotkey: bool) -> Result<Classic> {
+    pub fn new(paint: &Paint) -> Result<Classic> {
         Ok(Classic {
             name: paint.format(14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             detail: paint.format(13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             small: paint.format(12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             bold: paint.format(12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-            hotkey,
             edged: Cell::new(false),
             action_left: Cell::new(f32::MAX),
+            settings_left: Cell::new(f32::MAX),
         })
     }
 
@@ -116,9 +117,26 @@ impl Classic {
                 paint.fill(0.0, top, width, BAR, 0.0, paint.veil(0.06, 0.08));
                 paint.fill(0.0, top, width, 1.0, 0.0, line);
                 paint.icon(solar::SPEAKER, 18.0, top + 12.5, 15.0, paint.soft());
-                let mut left = width;
-                if let Some(action) = action(&picker.list.borrow()) {
-                    let key = width - 32.0;
+                let on_page = picker.in_settings();
+                let mut left = width - 10.0;
+                if self.has_button(picker) {
+                    let (word, icon) = if on_page { ("Back", 0.0) } else { ("Settings", 20.0) };
+                    let text = paint.width(word, &self.bold).ceil() + 1.0;
+                    left -= 20.0 + icon + text;
+                    let button = Place { x: left, y: top + 7.0, width: 20.0 + icon + text, height: 26.0 };
+                    paint.fill(button.x, button.y, button.width, button.height, 7.0, paint.veil(0.06, 0.08));
+                    if !on_page {
+                        paint.icon(solar::GEAR, left + 10.0, top + 13.0, 14.0, paint.soft());
+                    }
+                    paint.text(word, &self.bold, paint.soft(), left + 10.0 + icon, top, text, BAR);
+                    if picker.is_back_focused() {
+                        paint.outline(&button, 5.0, 7.0, paint.front());
+                    }
+                    self.settings_left.set(left);
+                    left -= 8.0;
+                }
+                if let Some(action) = action(&picker.list.borrow()).filter(|_| !on_page) {
+                    let key = left - 22.0;
                     paint.fill(key, top + 10.0, 22.0, 20.0, 5.0, paint.veil(0.06, 0.08));
                     paint.icon(RETURN, key + 5.0, top + 14.0, 12.0, paint.front());
                     let text = paint.measured(&action, &self.bold, paint.front(), key - 248.0, top, 240.0, BAR, true);
@@ -126,13 +144,14 @@ impl Classic {
                 }
                 self.action_left.set(left);
                 let problem = picker.problem.borrow();
+                let keys = crate::app::app().and_then(|app| app.held_keys());
                 let (hint, with) = match &*problem {
-                    Some(problem) => (problem.as_str(), paint.front()),
-                    None if picker.list.borrow().picking.is_some() => (crate::app::STAYS, paint.soft()),
-                    None if self.hotkey => ("Ctrl + Alt + O opens this", paint.soft()),
-                    None => ("Sound", paint.soft()),
+                    Some(problem) => (problem.clone(), paint.front()),
+                    None if on_page => ("Esc goes back".into(), paint.soft()),
+                    None if picker.list.borrow().picking.is_some() => (crate::app::STAYS.into(), paint.soft()),
+                    None => (keys.map_or("Sound".into(), |keys| format!("{keys} opens this")), paint.soft()),
                 };
-                paint.measured(hint, &self.small, with, 41.0, top, left - 41.0 - 16.0, BAR, false);
+                paint.measured(&hint, &self.small, with, 41.0, top, left - 41.0 - 16.0, BAR, false);
                 if self.edged.get() {
                     paint.fill(0.0, 0.0, width, 1.0, 0.0, line);
                     paint.fill(0.0, height - 1.0, width, 1.0, 0.0, line);
@@ -143,11 +162,20 @@ impl Classic {
             let _ = EndPaint(picker.window, &update);
         }
     }
+
+    /// The way to the settings is only in the first view, as on the Mac.
+    fn has_button(&self, picker: &Picker) -> bool {
+        picker.in_settings() || picker.list.borrow().picking.is_none()
+    }
 }
 
 impl Look for Classic {
     fn style(&self) -> (WINDOW_EX_STYLE, WINDOW_STYLE) {
         (WINDOW_EX_STYLE(0), WS_VSCROLL)
+    }
+
+    fn is_list(&self) -> bool {
+        true
     }
 
     fn font_size(&self) -> f32 {
@@ -173,8 +201,13 @@ impl Look for Classic {
         let px = |v: f32| pixels(v, picker.dpi);
         let area = &picker.area;
         let high = area.bottom - area.top;
-        let height = window_height(&picker.list.borrow(), picker.room.get(), picker.dpi).min(px(560.0).min(high * 8 / 10));
         let width = px(WIDTH).min(area.right - area.left);
+        let scale = picker.dpi as f32 / 96.0;
+        let height = match picker.page_height((width - 2 * px(EDGE)) as f32 / scale) {
+            Some(page) => around(picker.dpi) + (page * scale).ceil() as i32,
+            None => window_height(&picker.list.borrow(), picker.room.get(), picker.dpi),
+        };
+        let height = height.min(px(560.0).min(high * 8 / 10));
         let (left, top) = ((area.left + area.right - width) / 2, area.top + high / 5);
         let (above, edge) = (px(SEARCH + 1.0 + EDGE), px(EDGE));
         for (window, x, y, width, height) in [
@@ -206,6 +239,9 @@ impl Look for Classic {
     }
 
     fn hint(&self, picker: &Picker) -> (String, HFONT) {
+        if picker.in_settings() {
+            return ("Settings".into(), *picker.font);
+        }
         let speakers = picker.list.borrow().picking.is_some();
         (if speakers { "Search speakers\u{2026}" } else { "Search sound devices\u{2026}" }.into(), *picker.font)
     }
@@ -214,8 +250,13 @@ impl Look for Classic {
         let mut client = RECT::default();
         let _ = unsafe { GetClientRect(picker.window, &mut client) };
         let (x, y) = point(l);
-        let on_action = y >= client.bottom - pixels(BAR, picker.dpi) && x >= pixels(self.action_left.get(), picker.dpi);
-        on_action.then_some(Press::Confirm)
+        if y < client.bottom - pixels(BAR, picker.dpi) {
+            return None;
+        }
+        if self.has_button(picker) && x >= pixels(self.settings_left.get(), picker.dpi) {
+            return Some(if picker.in_settings() { Press::Back } else { Press::Settings });
+        }
+        (!picker.in_settings() && x >= pixels(self.action_left.get(), picker.dpi)).then_some(Press::Confirm)
     }
 
     fn message(&self, picker: &Picker, window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
@@ -261,19 +302,23 @@ fn action(list: &List) -> Option<String> {
     })
 }
 
+/// The height of all but the rows.
+fn around(dpi: u32) -> i32 {
+    pixels(SEARCH + 1.0 + EDGE, dpi) + pixels(EDGE, dpi) + pixels(BAR, dpi)
+}
+
 /// For every device and that many apps, so the window keeps its size while you type.
 fn window_height(list: &List, apps: usize, dpi: u32) -> i32 {
     let sides = [Side::Output, Side::Input].iter().filter(|&&side| list.devices.iter().any(|d| d.side == side)).count();
     let headings = sides + (apps > 0) as usize;
     let rows = (list.devices.len() + apps).max(1);
-    let around = pixels(SEARCH + 1.0 + EDGE, dpi) + pixels(EDGE, dpi) + pixels(BAR, dpi);
-    around + headings as i32 * pixels(HEADING, dpi) + rows as i32 * pixels(ROW, dpi)
+    around(dpi) + headings as i32 * pixels(HEADING, dpi) + rows as i32 * pixels(ROW, dpi)
 }
 
 impl Paint {
     /// Returns how wide the text came out, which is never more than the width given.
     #[allow(clippy::too_many_arguments)]
-    fn measured(
+    pub fn measured(
         &self,
         text: &str,
         format: &IDWriteTextFormat,

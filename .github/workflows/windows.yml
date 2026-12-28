@@ -13,7 +13,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -105,11 +105,11 @@ jobs:
               }
               [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, System.Text.StringBuilder text);
               [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
-              // the texts of a native list, which are also what a screen reader gets
+              // the texts of a native list, which are also what a screen reader gets; with room to spare, as one can change meanwhile
               public static string[] Rows(IntPtr list) {
                   string[] rows = new string[(int)SendMessage(list, 0x18B, IntPtr.Zero, IntPtr.Zero)];
                   for (int n = 0; n < rows.Length; n++) {
-                      System.Text.StringBuilder text = new System.Text.StringBuilder((int)SendMessage(list, 0x18A, (IntPtr)n, IntPtr.Zero) + 1);
+                      System.Text.StringBuilder text = new System.Text.StringBuilder(Math.Max((int)SendMessage(list, 0x18A, (IntPtr)n, IntPtr.Zero) + 1, 512));
                       SendMessage(list, 0x189, (IntPtr)n, text);
                       rows[n] = text.ToString();
                   }
@@ -215,6 +215,22 @@ jobs:
                   both[0].Mouse.Flags = 2;
                   both[1].Mouse.Flags = 4;
                   return SendInput(2, both, Marshal.SizeOf(typeof(Input))) == 2;
+              }
+              // real keys, which unlike posted ones count as held down: pressed one after the other, then let go in turn
+              public static bool Keys(bool down, bool up, ushort[] codes) {
+                  var all = new System.Collections.Generic.List<Input>();
+                  // a key in the same place as the mouse: its code, then 2 for letting go
+                  if (down) foreach (ushort code in codes) all.Add(new Input { Kind = 1, Mouse = new Mouse { X = code } });
+                  if (up) for (int n = codes.Length - 1; n >= 0; n--) all.Add(new Input { Kind = 1, Mouse = new Mouse { X = codes[n], Y = 2 } });
+                  return SendInput((uint)all.Count, all.ToArray(), Marshal.SizeOf(typeof(Input))) == all.Count;
+              }
+              [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+              [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr window, int id);
+              [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr window, int index);
+              public static string Text(IntPtr window) {
+                  var text = new System.Text.StringBuilder(256);
+                  SendMessage(window, 0xD, (IntPtr)text.Capacity, text);
+                  return text.ToString();
               }
               // where pictures of 4 bytes for each pixel differ from the first: a box in each place, and one for all other pixels
               public static Rect[] Changes(System.Collections.Generic.List<byte[]> pictures, int width, Rect[] places) {
@@ -325,7 +341,7 @@ jobs:
               [Win]::PostMessage($window, 0x10, $none, $none) | Out-Null
               Wait-Closed
           }
-          $keys = @{ Back = 8; Return = 13; Escape = 27; Left = 37; Up = 38; Right = 39; Down = 40 }
+          $keys = @{ Back = 8; Tab = 9; Return = 13; Escape = 27; Space = 32; Left = 37; Up = 38; Right = 39; Down = 40; Delete = 46; S = 83 }
           function Send-Key($window, [string]$key) {
               [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]$keys[$key], $none) | Out-Null
               Start-Sleep -Milliseconds 300
@@ -386,7 +402,8 @@ jobs:
               Write-Host "::error::$line"
           }
           function Write-Skipped([string]$what) {
-              "$name, ${what}: SKIPPED, not checked" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
+              # a paragraph of its own, or it is lost between the other lines
+              "`n> **SKIPPED, not checked:** $name, $what`n" | Tee-Object -Append $env:GITHUB_STEP_SUMMARY
               Write-Host "::warning::$name, ${what}: skipped, not checked"
           }
           # goes on after a fault with a new start of the app
@@ -524,7 +541,7 @@ jobs:
               Test-Part "menu open during a check" {
                   Start-CheckBehindWindow
                   Open-Menu
-                  $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 2)
+                  $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 4)
                   if ($item -notlike "Checking for Updates*, grey") { throw "The menu says '$item'" }
                   $window = [Win]::Find($none, "AudioSwitchPicker")
                   if ($window -ne $none) { Close-Picker $window }
@@ -552,7 +569,8 @@ jobs:
               if ($app.ExitCode -ne 0) { throw "It quit with $($app.ExitCode)" }
           }
 
-          # what the app stores: the choice between the two designs, and that it has asked about starting with Windows
+          # what the app stores: the choice between the two designs, other keys than the standard ones, and that it has
+          # asked about starting with Windows
           $own = "HKCU:\Software\Audio Switch"
           function Clear-Own { if (Test-Path $own) { Remove-Item $own } }
           function Get-Own([string]$value) { (Get-ItemProperty $own -ErrorAction Ignore).$value }
@@ -563,6 +581,17 @@ jobs:
               Set-ItemProperty $own Asked 1 -Type DWord
           }
           Reset-Own
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          $approved = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+          function Get-Run { (Get-ItemProperty $run -ErrorAction Ignore)."Audio Switch" }
+          function Clear-Start {
+              Clear-Own
+              foreach ($key in $run, $approved) { Remove-ItemProperty $key "Audio Switch" -ErrorAction Ignore }
+          }
+          function Assert-Stored($command, $asked, [string]$when) {
+              if ((Get-Run) -ne $command) { throw "Windows would start '$(Get-Run)' $when" }
+              if ((Get-Own "Asked") -ne $asked) { throw "The answer stored is '$(Get-Own "Asked")' $when" }
+          }
           [Win]::Animate($true)
           # over a remote connection the app does not move either
           $isAnimated = [Win]::IsAnimated()
@@ -775,6 +804,492 @@ jobs:
                   Reset-Own
               }
           }
+          # the settings page: every control and text is a row of the native list
+          $standardKeys = "Change the shortcut, now Ctrl + Alt + O, Opens the window"
+          $recordsKeys = "Press the new keys, Esc cancels, Delete turns it off"
+          function Get-Rows($window) { [Win]::Rows([Win]::Find($window, "ListBox")) }
+          function Wait-Row($window, [string]$row, [int]$seconds = 5) {
+              foreach ($n in 1..($seconds * 10)) { if (@(Get-Rows $window) -contains $row) { return }; Start-Sleep -Milliseconds 100 }
+              throw "There is no '$row' in: $(@(Get-Rows $window) -join ' | ')"
+          }
+          function Get-Chosen($window) {
+              $at = [Win]::Chosen([Win]::Find($window, "ListBox"))
+              if ($at -ge 0) { @(Get-Rows $window)[$at] }
+          }
+          # the gear at the top right, or the button in the bar; its double click must do no more than a single one
+          function Click-Settings($window) {
+              # a click soon after a change does not count
+              Start-Sleep -Milliseconds 800
+              $rect = Get-Rect $window
+              $width = $rect.Right - $rect.Left
+              if ($classic) { [Win]::Click($window, $width - 40, $rect.Bottom - $rect.Top - 20, 0x201) } else { [Win]::Click($window, $width - 18, 18, 0x201) }
+          }
+          function Open-Settings {
+              $window = Open-Picker
+              Click-Settings $window
+              Wait-Row $window "General"
+              Wait-Still $window
+              Assert-Place $window
+              $window
+          }
+          # Tab until it is there
+          function Step-To($window, [string]$row) {
+              foreach ($n in 1..40) {
+                  if ((Get-Chosen $window) -like $row) { return }
+                  Send-Key $window "Tab"
+              }
+              throw "Tab does not reach '$row' in: $(@(Get-Rows $window) -join ' | ')"
+          }
+          function Use-Row($window, [string]$row) {
+              Step-To $window $row
+              # or it could count as the second half of a double press
+              Start-Sleep -Milliseconds 600
+              Send-Key $window "Space"
+          }
+          # both presses wait in the queue together, so the second is always quick
+          function Use-RowTwice($window, [string]$row, [string]$key = "Space") {
+              Step-To $window $row
+              Start-Sleep -Milliseconds 600
+              foreach ($n in 1..2) { [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]$keys[$key], $none) | Out-Null }
+              Start-Sleep -Milliseconds 300
+          }
+          function Assert-NoBox($window) {
+              if ([Win]::Shown($app.Id, "#32770").Length) { throw "The settings showed a message box" }
+              if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "The settings closed" }
+          }
+          # Ctrl is 17, Alt 18, and a letter its capital one
+          function Press-Keys([int[]]$codes, $window = $none) {
+              if ($window -ne $none) { Wait-Until { [Win]::GetForegroundWindow() -eq $window } "The window is not in front, so it gets no keys" }
+              if (-not [Win]::Keys($true, $true, [uint16[]]$codes)) { throw "Windows did not take the keys of the test" }
+              Start-Sleep -Milliseconds 300
+          }
+          # while a program has some keys, Windows gives them to no other window; so here only Ctrl and Alt are real
+          function Post-WithCtrlAlt($window, [int]$code) {
+              Wait-Until { [Win]::GetForegroundWindow() -eq $window } "The window is not in front, so it gets no keys"
+              try {
+                  [Win]::Keys($true, $false, [uint16[]](17, 18)) | Out-Null
+                  Start-Sleep -Milliseconds 300
+                  [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]$code, $none) | Out-Null
+                  Start-Sleep -Milliseconds 300
+              } finally { [Win]::Keys($false, $true, [uint16[]](17, 18)) | Out-Null }
+          }
+          # keys that belong to the test for a while
+          function Use-Taken([int]$code, [scriptblock]$tries) {
+              if (-not [Win]::RegisterHotKey($none, 7, 3, $code)) { throw "The test could not take the keys" }
+              try { & $tries } finally { [Win]::UnregisterHotKey($none, 7) | Out-Null }
+          }
+          function Send-ToMenu([string]$key) {
+              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]$keys[$key], $none) | Out-Null
+              Start-Sleep -Milliseconds 100
+          }
+          function Wait-NoMenu { Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close" }
+          # counted without the lines between them
+          function Select-MenuItem([int]$number) {
+              Open-Menu
+              foreach ($n in 1..$number) { Send-ToMenu "Down" }
+              Send-ToMenu "Return"
+              Wait-NoMenu
+          }
+          # counted with the lines between them, from 0
+          function Get-MenuItem([int]$at) {
+              Open-Menu
+              [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], $at)
+              Send-ToMenu "Escape"
+              Wait-NoMenu
+          }
+          # as if the person may not write there
+          function Use-Denied([string]$key, [scriptblock]$tries) {
+              if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+              $rule = New-Object Security.AccessControl.RegistryAccessRule ([Security.Principal.WindowsIdentity]::GetCurrent().User, "SetValue", "Deny")
+              # not with Set-Acl, which has to be able to write for that
+              $handle = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(($key -replace "^HKCU:\\", ""), [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Security.AccessControl.RegistryRights]"ReadPermissions, ChangePermissions")
+              try {
+                  $access = $handle.GetAccessControl("Access")
+                  $access.AddAccessRule($rule)
+                  $handle.SetAccessControl($access)
+                  try {
+                      $isDenied = $false
+                      try { Set-ItemProperty $key "Test" 1 -ErrorAction Stop } catch { $isDenied = $true }
+                      if ($isDenied) { & $tries } else {
+                          Remove-ItemProperty $key "Test"
+                          Write-Skipped "settings that cannot be saved, because this account may write to $key all the same"
+                      }
+                  } finally {
+                      $access = $handle.GetAccessControl("Access")
+                      $access.RemoveAccessRule($rule) | Out-Null
+                      $handle.SetAccessControl($access)
+                  }
+              } finally { $handle.Dispose() }
+          }
+          # each on a new start, because the keys, the start with Windows and the design are real in the demo too
+          function Test-Page([string]$title, [scriptblock]$steps, [switch]$keeps) {
+              if (-not $app.HasExited) { Stop-App }
+              Test-Part "settings, $title" {
+                  try {
+                      & $steps
+                      Stop-App
+                  } finally {
+                      if (-not $keeps) { Clear-Start; Reset-Own }
+                  }
+              }
+          }
+          function Test-Settings {
+              $tail = if ($classic) { "-classic" } else { "" }
+              Clear-Start
+              Reset-Own
+              Test-Page "ways in and out" {
+                  $window = Open-Settings
+                  Wait-Row $window "Reset Spotify, Studio Headphones"
+                  $now = @(Get-Rows $window) -join " | "
+                  $designs = if ($classic) { "New design | Classic design, selected" } else { "New design, selected | Classic design" }
+                  $right = "General | $standardKeys | Start with Windows, off | $designs | Check for updates, You have 1.0 | Open apps with their own speaker | Reset Racing Game, Speakers (Realtek Audio) | Reset Spotify, Studio Headphones | Back"
+                  if ($now -ne $right) { throw "The page says: $now" }
+                  Test-Name $window "Edit" 50004 "Settings"
+                  Test-Name $window "ListBox" 50008 "Settings"
+                  # nothing can be typed, and Esc goes back to the same view
+                  Send-Text $window "x"
+                  if ([Win]::Text([Win]::Find($window, "Edit")) -or @(Get-Rows $window)[0] -ne "General") { throw "The page can be typed in" }
+                  Send-Key $window "Escape"
+                  Wait-Row $window "Output"
+                  Assert-Place $window
+                  Assert-Rows $window "Output" "Studio Headphones, Output, volume 35%" "Chrome, App, set to Default"
+                  Test-Name $window "Edit" 50004 "Search sound devices"
+                  Send-Key $window "Down"
+                  if ((Get-Chosen $window) -like "Studio Headphones, Output*") { throw "The arrows do nothing after the way back" }
+                  Send-Text $window "game"
+                  Assert-Rows $window "Apps" "Racing Game, App, set to Speakers (Realtek Audio)"
+                  Send-Key $window "Return"
+                  Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+
+                  # the keys, from the speakers for an app and back to them with a double click on the button
+                  Press-Keys (17, 0xBC) $window
+                  Wait-Row $window "General"
+                  Start-Sleep -Milliseconds 800
+                  if ($classic) { Click-Settings $window } else { [Win]::Click($window, 18, 18, 0x201) }
+                  Wait-Row $window "Racing Game"
+                  Start-Sleep -Milliseconds 800
+                  Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
+                  Send-Key $window "Escape"
+                  Assert-Rows $window "Output" "Racing Game, App, set to Speakers (Realtek Audio)"
+
+                  # Back by the space bar, which must not type
+                  Press-Keys (17, 0xBC) $window
+                  Wait-Row $window "General"
+                  Use-Row $window "Back"
+                  Wait-Row $window "Output"
+                  if ([Win]::Text([Win]::Find($window, "Edit"))) { throw "The space bar on Back typed into the search" }
+                  Close-Picker $window
+
+                  $item = Get-MenuItem 1
+                  if ($item -notlike "Settings*`tCtrl+,") { throw "The menu says '$item'" }
+                  Select-MenuItem 2
+                  Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The menu did not open the window"
+                  $window = [Win]::Find($none, "AudioSwitchPicker")
+                  Wait-Row $window "General"
+                  Wait-Still $window
+                  Assert-Place $window
+                  Save-Picture $window "settings-from-menu$tail"
+                  Send-Key $window "Escape"
+                  Wait-Row $window "Output"
+                  Assert-Place $window
+                  Assert-Rows $window "Output" "Studio Headphones, Output, volume 35%" "Chrome, App, set to Default"
+                  Send-Text $window "tele"
+                  Assert-Rows $window "Output" "Television, Output, muted"
+                  Close-Picker $window
+              }
+              Test-Page "Return on Back" {
+                  # the second quick press must not switch to the highlighted device
+                  $window = Open-Settings
+                  Use-RowTwice $window "Back" "Return"
+                  Wait-Row $window "Output"
+                  Assert-NoBox $window
+                  Assert-Rows $window "Output" "Studio Headphones, Output, volume 35%"
+                  Start-Sleep -Milliseconds 800
+                  Send-Key $window "Return"
+                  Wait-Closed
+                  $window = Open-Picker
+                  Assert-Rows $window "Output" "Speakers (Realtek Audio), Output, volume 64%" "Studio Headphones, Output, in use, volume 35%"
+                  Close-Picker $window
+              }
+              Test-Page "pictures" {
+                  foreach ($look in "light", "dark") {
+                      Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
+                      $window = Open-Settings
+                      Wait-Row $window "Reset Spotify, Studio Headphones"
+                      Save-Picture $window "settings-page-$look$tail"
+                      Step-To $window "New design*"
+                      Save-Picture $window "settings-ring-$look$tail"
+                      Step-To $window "Back"
+                      Save-Picture $window "settings-ring-back-$look$tail"
+                      Use-Row $window $standardKeys
+                      Wait-Row $window $recordsKeys
+                      Save-Picture $window "settings-recording-$look$tail"
+                      Use-Taken 0x44 {
+                          Post-WithCtrlAlt $window 0x44
+                          Wait-Row $window "Change the shortcut, now Ctrl + Alt + O, Ctrl + Alt + D is taken"
+                      }
+                      Save-Picture $window "settings-taken-$look$tail"
+                      Close-Picker $window
+                  }
+                  # without keys, and without an app that has its own speaker
+                  $window = Open-Settings
+                  Use-Row $window $standardKeys
+                  Wait-Row $window $recordsKeys
+                  Send-Key $window "Delete"
+                  Use-Row $window "Reset Racing Game*"
+                  # after the last one Tab is on Back, which a second quick press must not reach
+                  Use-RowTwice $window "Reset Spotify*"
+                  Wait-Row $window "Spotify, Default"
+                  Close-Picker $window
+                  foreach ($look in "light", "dark") {
+                      Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
+                      $window = Open-Settings
+                      Wait-Row $window "None right now. Go back and click an app to choose its speaker."
+                      Wait-Row $window "Change the shortcut, now none, Use the taskbar icon"
+                      Save-Picture $window "settings-none-$look$tail"
+                      Close-Picker $window
+                  }
+              }
+              Test-Page "new keys" -keeps {
+                  $window = Open-Settings
+                  $list = [Win]::Find($window, "ListBox")
+                  # a double click only begins it
+                  Start-Sleep -Milliseconds 800
+                  [Win]::ClickRow($list, [array]::IndexOf(@(Get-Rows $window), $standardKeys), $true)
+                  Start-Sleep -Milliseconds 300
+                  Wait-Row $window $recordsKeys
+                  Send-Key $window "S"
+                  Wait-Row $window "Press the new keys, Add Ctrl or Alt."
+                  Send-Key $window "Escape"
+                  Wait-Row $window $standardKeys
+                  # the keys it has only end it
+                  Use-Row $window $standardKeys
+                  Wait-Row $window $recordsKeys
+                  Press-Keys (17, 18, 0x4F) $window
+                  Wait-Row $window $standardKeys
+                  Assert-NoBox $window
+                  if ($null -ne (Get-Own "Shortcut")) { throw "Something was stored although nothing changed" }
+                  # taken: the old ones stay and work
+                  Use-Taken 0x44 {
+                      Use-Row $window $standardKeys
+                      Wait-Row $window $recordsKeys
+                      Post-WithCtrlAlt $window 0x44
+                      Wait-Row $window "Change the shortcut, now Ctrl + Alt + O, Ctrl + Alt + D is taken"
+                  }
+                  Assert-NoBox $window
+                  Close-Picker $window
+                  Press-Keys (17, 18, 0x4F)
+                  Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The old keys do not work any more"
+                  Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
+
+                  $window = Open-Settings
+                  Use-Row $window $standardKeys
+                  Wait-Row $window $recordsKeys
+                  Press-Keys (17, 18, 0x53) $window
+                  Wait-Row $window "Change the shortcut, now Ctrl + Alt + S, Opens the window"
+                  Wait-Row $window "Reset the shortcut"
+                  if ((Get-Own "Shortcut") -ne 0x30053) { throw "The keys stored are $(Get-Own "Shortcut")" }
+                  Send-Key $window "Escape"
+                  Wait-Row $window "Output"
+                  if ([Win]::Text([Win]::Find($window, "Edit"))) { throw "The keys typed into the search" }
+                  Save-Picture $window "settings-other-keys$tail"
+                  Close-Picker $window
+                  $item = Get-MenuItem 0
+                  if ($item -ne "Open`tCtrl+Alt+S") { throw "The menu says '$item'" }
+                  Press-Keys (17, 18, 0x4F)
+                  Start-Sleep -Milliseconds 800
+                  if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "The old keys still open the window" }
+                  Press-Keys (17, 18, 0x53)
+                  Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The new keys do not open the window"
+                  Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
+              }
+              Test-Page "keys after a restart" {
+                  Press-Keys (17, 18, 0x53)
+                  Wait-Until { [Win]::Find($none, "AudioSwitchPicker") -ne $none } "The keys were not kept"
+                  Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
+                  $window = Open-Settings
+                  $now = "Change the shortcut, now Ctrl + Alt + S"
+                  Use-Taken 0x4F {
+                      Use-Row $window "Reset the shortcut"
+                      Wait-Row $window "$now, Ctrl + Alt + O is taken"
+                  }
+                  if ((Get-Own "Shortcut") -ne 0x30053) { throw "The keys stored are $(Get-Own "Shortcut") after a Reset that failed" }
+                  # a second quick press must not record
+                  Use-RowTwice $window "Reset the shortcut"
+                  Wait-Row $window $standardKeys
+                  if ($null -ne (Get-Own "Shortcut")) { throw "The standard keys leave something stored" }
+                  if ((Get-Chosen $window) -ne $standardKeys) { throw "After Reset Tab is on '$(Get-Chosen $window)'" }
+                  # none
+                  Use-Row $window $standardKeys
+                  Wait-Row $window $recordsKeys
+                  Send-Key $window "Delete"
+                  Wait-Row $window "Change the shortcut, now none, Use the taskbar icon"
+                  if ((Get-Own "Shortcut") -ne 0) { throw "No keys are stored as '$(Get-Own "Shortcut")'" }
+                  # after Reset the wider button of the keys is under the pointer, and a double click must not reach it
+                  Start-Sleep -Milliseconds 800
+                  [Win]::ClickRow([Win]::Find($window, "ListBox"), [array]::IndexOf(@(Get-Rows $window), "Reset the shortcut"), $true)
+                  Start-Sleep -Milliseconds 300
+                  Wait-Row $window $standardKeys
+                  # nor a second click that is held until the time for one is over
+                  Use-Row $window $standardKeys
+                  Wait-Row $window $recordsKeys
+                  Send-Key $window "Delete"
+                  Wait-Row $window "Reset the shortcut"
+                  Start-Sleep -Milliseconds 800
+                  $list = [Win]::Find($window, "ListBox")
+                  $rect = [Win]::RowPlace($list, [array]::IndexOf(@(Get-Rows $window), "Reset the shortcut"))
+                  $at = [IntPtr]([int](($rect.Top + $rect.Bottom) / 2) * 65536 + [int](($rect.Left + $rect.Right) / 2))
+                  foreach ($message in 0x201, 0x202, 0x203) { [Win]::PostMessage($list, $message, $none, $at) | Out-Null }
+                  Start-Sleep -Milliseconds 700
+                  [Win]::PostMessage($list, 0x202, $none, $at) | Out-Null
+                  Start-Sleep -Milliseconds 300
+                  Wait-Row $window $standardKeys
+                  # works, but cannot be saved
+                  Use-Denied $own {
+                      Use-Row $window "Change the shortcut*"
+                      Wait-Row $window $recordsKeys
+                      Press-Keys (17, 18, 0x53) $window
+                      Wait-Row $window "$now, Windows did not save it"
+                      Assert-NoBox $window
+                  }
+                  Use-Row $window "Change the shortcut*"
+                  Wait-Row $window $recordsKeys
+                  Send-Key $window "Delete"
+                  Wait-Row $window "Change the shortcut, now none, Use the taskbar icon"
+                  Close-Picker $window
+                  $item = Get-MenuItem 0
+                  if ($item -ne "Open") { throw "The menu says '$item' without keys" }
+                  Press-Keys (17, 18, 0x4F)
+                  Start-Sleep -Milliseconds 800
+                  if ([Win]::Find($none, "AudioSwitchPicker") -ne $none) { throw "The window opened although the keys are off" }
+              }
+              # the keys are the test's before the app starts
+              Use-Taken 0x4F {
+                  Test-Page "keys taken at the start" {
+                      $window = Open-Settings
+                      Wait-Row $window "Change the shortcut, now Ctrl + Alt + O, Taken by another app"
+                      Close-Picker $window
+                      $item = Get-MenuItem 0
+                      if ($item -ne "Open") { throw "The menu says '$item' although the keys are taken" }
+                  }
+              }
+              Test-Page "start with Windows" {
+                  Remove-ItemProperty $own Asked
+                  $window = Open-Settings
+                  Use-Row $window "Start with Windows, off"
+                  Wait-Row $window "Start with Windows, on"
+                  Assert-Stored "`"$exe`" --hidden" 1 "after it was switched on"
+                  Use-Row $window "Start with Windows, on"
+                  Wait-Row $window "Start with Windows, off"
+                  Assert-Stored $null 1 "after it was switched off"
+                  Use-Denied $run {
+                      Use-Row $window "Start with Windows, off"
+                      Wait-Row $window "Start with Windows, off, Windows did not allow it"
+                      Assert-NoBox $window
+                      Save-Picture $window "settings-start$tail"
+                  }
+                  Close-Picker $window
+              }
+              Test-Page "design" {
+                  $window = Open-Settings
+                  $here = $classic
+                  Use-Denied $own {
+                      $other = if ($here) { "New design" } else { "Classic design" }
+                      Use-Row $window $other
+                      Wait-Row $window "$other, Windows did not save it"
+                      Assert-NoBox $window
+                  }
+                  foreach ($to in (-not $here), $here) {
+                      $chosen = if ($to) { "Classic design" } else { "New design" }
+                      Use-Row $window "$chosen*"
+                      Wait-Row $window "$chosen, selected"
+                      if ((Get-Own "Design") -ne $(if ($to) { "Classic" } else { $null })) { throw "The design stored is '$(Get-Own "Design")' after $chosen" }
+                      # this window stays, and the next one has the other look
+                      Assert-NoBox $window
+                      Assert-Place $window
+                      Close-Picker $window
+                      $classic = $to
+                      $window = Open-Settings
+                  }
+                  Close-Picker $window
+              }
+              Test-Page "update" {
+                  $window = Open-Settings
+                  Use-Row $window "Check for updates, You have 1.0"
+                  # a second press must not reach what the button becomes
+                  Send-Key $window "Space"
+                  Wait-Until { @(Get-Rows $window) -match "is ready$|Try again\.$" } "No answer to the check" 60
+                  $row = @(Get-Rows $window) -match "is ready$|Try again\.$"
+                  Write-Host "$name, settings: $row"
+                  if ($row -notmatch "^Download the update, [\d.]+ is ready$" -and $row -ne "Check for updates, Could not check. Try again.") { throw "The page says '$row'" }
+                  Start-Sleep 1
+                  Assert-NoBox $window
+                  Save-Picture $window "settings-update$tail"
+                  Close-Picker $window
+                  # an answer for a page that has closed is for nobody
+                  $window = Open-Settings
+                  Step-To $window "Check for updates*"
+                  Start-Sleep -Milliseconds 600
+                  # both wait in the queue together, so it closes before an answer can come
+                  [Win]::PostMessage([Win]::Find($window, "Edit"), 0x100, [IntPtr]32, $none) | Out-Null
+                  [Win]::PostMessage($window, 0x10, $none, $none) | Out-Null
+                  Wait-Closed
+                  $item = Get-MenuItem 4
+                  if ($item -notlike "Checking for Updates*") { Write-Skipped "an answer after the settings closed, because the menu already said '$item'" }
+                  foreach ($n in 1..30) {
+                      if ($item -like "Check for Updates*") { break }
+                      Start-Sleep 2
+                      $item = Get-MenuItem 4
+                  }
+                  if ($item -notlike "Check for Updates*") { throw "The menu still says '$item'" }
+                  if ([Win]::Shown($app.Id, "#32770").Length) { throw "The answer for the closed page came as a message box" }
+              }
+              Test-Page "reset an app" {
+                  $window = Open-Settings
+                  Wait-Row $window "Reset Racing Game, Speakers (Realtek Audio)"
+                  # a second quick press must not reset the next one
+                  Use-RowTwice $window "Reset Racing Game*"
+                  Wait-Row $window "Racing Game, Default"
+                  Wait-Row $window "Reset Spotify, Studio Headphones"
+                  # its button has gone, so Tab is on the next one
+                  if ((Get-Chosen $window) -ne "Reset Spotify, Studio Headphones") { throw "After Reset Tab is on '$(Get-Chosen $window)'" }
+                  Start-Sleep -Milliseconds 800
+                  [Win]::ClickRow([Win]::Find($window, "ListBox"), [array]::IndexOf(@(Get-Rows $window), "Reset Spotify, Studio Headphones"), $true)
+                  Wait-Row $window "Spotify, Default"
+                  Assert-NoBox $window
+                  Save-Picture $window "settings-reset$tail"
+                  Send-Key $window "Escape"
+                  Wait-Row $window "Racing Game, App, set to Default"
+                  Wait-Row $window "Spotify, App, set to Default"
+                  Close-Picker $window
+              }
+              if (-not $classic) {
+                  Test-Page "no motion" {
+                      [Win]::Animate($false)
+                      try {
+                          $window = Open-Picker
+                          Click-Settings $window
+                          Wait-Row $window "General"
+                          $first = (Get-Places $window) -join ", "
+                          Start-Sleep 1
+                          if ($first -ne ((Get-Places $window) -join ", ")) { throw "The way to the settings moves although animations are off" }
+                          Assert-Shell $window
+                          Close-Picker $window
+                      } finally { [Win]::Animate($true) }
+                  }
+              }
+          }
+          # the exe for people is as new as the newest release
+          function Test-NewestVersion {
+              Test-Page "newest version" {
+                  $window = Open-Settings
+                  Use-Row $window "Check for updates, You have*"
+                  Wait-Until { @(Get-Rows $window) -match "is the newest$|Try again\.$" } "No answer to the check" 60
+                  Assert-NoBox $window
+                  Save-Picture $window "settings-released"
+                  Close-Picker $window
+              }
+          }
           function Test-Idle([string]$when, [int]$most) {
               $app.Refresh()
               $start = $app.TotalProcessorTime
@@ -878,12 +1393,12 @@ jobs:
                   if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on an app chose a speaker" }
                   Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
                   if ($classic) {
-                      # the bar at the bottom does what Return does
+                      # the bar at the bottom does what Return does, left of the way to the settings
                       Close-Picker $window
                       $window = Open-Picker
                       Send-Text $window "game"
                       $rect = Get-Rect $window
-                      [Win]::Click($window, $rect.Right - $rect.Left - 40, $rect.Bottom - $rect.Top - 20, 0x201)
+                      [Win]::Click($window, $rect.Right - $rect.Left - 150, $rect.Bottom - $rect.Top - 20, 0x201)
                       Start-Sleep -Milliseconds 800
                       if ([Win]::Find($none, "AudioSwitchPicker") -ne $window) { throw "A double click on the bar chose a speaker" }
                       Assert-Rows $window "Racing Game" "Default" "Speakers (Realtek Audio), Output, in use, volume 64%"
@@ -925,12 +1440,18 @@ jobs:
                   if ($isDemo) { Test-Part "choice of design" { Test-Design } }
               }
 
-              $before = Get-Held
-              foreach ($n in 1..$(if ($classic) { 10 } else { 30 })) {
+              function Test-Opening {
                   $window = Open-Picker
+                  Press-Keys (17, 0xBC) $window
+                  Wait-Row $window "General"
+                  Send-Key $window "Escape"
                   if ($isDemo) { Show-Speakers $window "game" }
                   Close-Picker $window
               }
+              # what Windows loads only once for the settings
+              foreach ($n in 1..2) { Test-Opening }
+              $before = Get-Held
+              foreach ($n in 1..$(if ($classic) { 10 } else { 30 })) { Test-Opening }
               Assert-NoLeak $before
 
               # with the dot, a new start of the app is also seen here; the older design has nothing of its own in this
@@ -953,6 +1474,7 @@ jobs:
                   Start-Check 0x10
                   Stop-App
               }
+              if ($isDemo) { Test-Settings } elseif (-not $classic) { Test-NewestVersion }
           }
 
           # apps that take three seconds to find must hold up nothing, and the window grows upwards when they come
@@ -1074,6 +1596,35 @@ jobs:
               Assert-Rows $window "Chrome" "Speakers (Realtek Audio), Output, in use, volume 64%" "Default"
               Save-Picture $window "awkward-partly$tail"
               Close-Picker $window
+              # the settings with all that: long names never push the button out, and the last one can be reached
+              foreach ($look in "light", "dark") {
+                  Set-ItemProperty $theme AppsUseLightTheme ([int]($look -eq "light")) -Type DWord
+                  $window = Open-Picker
+                  $list = [Win]::Find($window, "ListBox")
+                  $style = [Win]::GetWindowLong($list, -16)
+                  Close-Picker $window
+                  $window = Open-Settings
+                  $list = [Win]::Find($window, "ListBox")
+                  $long = "Reset The Extraordinarily Long Name of Video Meeting Program Number 18"
+                  Wait-Row $window "$long, Living Room Television with Surround Sound (High Definition Audio Device)"
+                  Save-Picture $window "settings-long-$look$tail"
+                  Send-Key $window "Up"
+                  Send-Key $window "Up"
+                  $rect = Get-Rect $list
+                  $button = [Win]::RowPlace($list, [Win]::Chosen($list))
+                  $line = "$($button.Left) $($button.Top) $($button.Right) $($button.Bottom) in a list of $($rect.Right - $rect.Left) x $($rect.Bottom - $rect.Top)"
+                  if ($button.Top -lt 0 -or $button.Bottom -gt $rect.Bottom - $rect.Top -or $button.Right -gt $rect.Right - $rect.Left) { throw "The last Reset is not in view: $line" }
+                  if ([Win]::RowPlace($list, 0).Top -ge 0) { throw "The page did not scroll" }
+                  Use-Row $window "$long*"
+                  Wait-Row $window "$long, Could not reset it"
+                  Assert-NoBox $window
+                  Save-Picture $window "settings-long-end-$look$tail"
+                  Send-Key $window "Escape"
+                  Wait-Row $window "Output"
+                  # with the scroll bar of the older design
+                  if (([Win]::GetWindowLong($list, -16) -band 0x200000) -ne ($style -band 0x200000)) { throw "The settings changed the scroll bar of the list" }
+                  Close-Picker $window
+              }
               Stop-App
           }
           $classic = $false
@@ -1106,13 +1657,6 @@ jobs:
           $name = "first-start"
           $isDemo = $false
           $exe = "$(Resolve-Path target/release/audio-switch.exe)"
-          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-          $approved = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-          function Get-Run { (Get-ItemProperty $run -ErrorAction Ignore)."Audio Switch" }
-          function Clear-Start {
-              Clear-Own
-              foreach ($key in $run, $approved) { Remove-ItemProperty $key "Audio Switch" -ErrorAction Ignore }
-          }
           function Start-Shown([string]$file = $exe) {
               $app = Start-Process $file -PassThru
               $null = $app.Handle
@@ -1133,10 +1677,6 @@ jobs:
               Start-Sleep 1
               if ([Win]::Shown($app.Id, "#32770").Length) { throw "It asks $when" }
               Close-Picker ([Win]::Find($none, "AudioSwitchPicker"))
-          }
-          function Assert-Stored($command, $asked, [string]$when) {
-              if ((Get-Run) -ne $command) { throw "Windows would start '$(Get-Run)' $when" }
-              if ((Get-Own "Asked") -ne $asked) { throw "The answer stored is '$(Get-Own "Asked")' $when" }
           }
           # the message that tells a button of this kind of question to be pressed: 6 is Yes, 7 is Not now
           function Send-Answer($box, [int]$button) {
@@ -1190,7 +1730,7 @@ jobs:
               $command = "`"$exe`" --hidden"
               Assert-Stored $command 1 "after Yes"
               Open-Menu
-              $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 1)
+              $item = [Win]::MenuItem([Win]::Shown($app.Id, "#32768")[0], 3)
               if ($item -ne "Start with Windows, ticked") { throw "The menu says '$item' after Yes" }
               [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x100, [IntPtr]27, $none) | Out-Null
               Wait-Until { -not [Win]::Shown($app.Id, "#32768").Length } "The menu did not close"
@@ -1218,12 +1758,17 @@ jobs:
               if ([Win]::Message($box) -notlike "*temporary folder*out of the zip*") { throw "In a temporary folder it says '$([Win]::Message($box))'" }
               Close-Answer $box
               Assert-Opens "after it said to move"
-              # S is for "Start with Windows"
-              Open-Menu
-              [Win]::PostMessage([Win]::Find($none, "AudioSwitchTray"), 0x102, [IntPtr][int][char]"s", $none) | Out-Null
+              Select-MenuItem 3
               $box = Wait-Box
               if ([Win]::Message($box) -notlike "*temporary folder*out of the zip*") { throw "The menu in a temporary folder says '$([Win]::Message($box))'" }
               Close-Answer $box
+              # on the settings page only a line says so
+              $window = Open-Settings
+              Use-Row $window "Start with Windows, off"
+              Wait-Row $window "Start with Windows, off, Move the app out of the zip first"
+              Assert-NoBox $window
+              Save-Picture $window "settings-zip"
+              Close-Picker $window
               Stop-App
               Assert-Stored $null $null "from a temporary folder"
           } catch {

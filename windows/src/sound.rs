@@ -1,8 +1,8 @@
 //! The sound devices and playing apps Windows knows, and switching between devices.
 #[cfg(feature = "demo")]
-pub use demo::{Sound, apps, assign, icon, output, switch};
+pub use demo::{Sound, apps, assign, can_route, icon, output, switch};
 #[cfg(not(feature = "demo"))]
-pub use real::{Sound, apps, assign, icon, output, switch};
+pub use real::{Sound, apps, assign, can_route, icon, output, switch};
 
 #[cfg(not(feature = "demo"))]
 mod real {
@@ -100,6 +100,11 @@ mod real {
                 (!found.is_null()).then(|| IAudioPolicyConfig::from_raw(found))
             })
         }
+    }
+
+    /// Whether an app can have its own speaker here. Without that there are no apps, as if none were open.
+    pub fn can_route() -> bool {
+        policy().is_some()
     }
 
     pub struct Sound {
@@ -678,6 +683,10 @@ mod demo {
             };
             made_up.into_iter().enumerate().map(device).filter(|d| !is("few") || matches!(d.id.as_str(), "0" | "1" | "3")).collect()
         }
+    }
+
+    pub fn can_route() -> bool {
+        true
     }
 
     pub fn apps(_closed: &AtomicBool) -> Vec<App> {

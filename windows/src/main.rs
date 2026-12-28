@@ -1,4 +1,4 @@
-//! Picks the sound output or microphone from a small window, opened with Ctrl + Alt + O.
+//! Picks the sound output or microphone from a small window, opened with a hotkey.
 //! This file holds what needs no Windows, so its tests run anywhere.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![cfg_attr(any(not(windows), feature = "demo"), allow(dead_code))]
@@ -12,8 +12,11 @@ mod classic;
 #[cfg(windows)]
 mod icon;
 mod motion;
+#[cfg(windows)]
+mod page;
 #[cfg(all(test, windows, not(feature = "demo")))]
 mod player;
+mod settings;
 #[cfg(windows)]
 mod sound;
 mod update;
@@ -32,9 +35,13 @@ mod solar {
     pub const WINDOW: &str = "M2 12C2 7.28595 2 4.92893 3.46447 3.46447C4.92893 2 7.28595 2 12 2C16.714 2 19.0711 2 20.5355 3.46447C22 4.92893 22 7.28595 22 12C22 16.714 22 19.0711 20.5355 20.5355C19.0711 22 16.714 22 12 22C7.28595 22 4.92893 22 3.46447 20.5355C2 19.0711 2 16.714 2 12ZM12 6H12.0001|M2 9.5H9M9 9.5H22M9 9.5V21.9799M9 6H9.0001M6 6H6.0001";
     pub const SEARCH: &str = "M18.5 18.5L22 22|M21 11.5C21 16.7467 16.7467 21 11.5 21C6.2533 21 2 16.7467 2 11.5C2 6.2533 6.2533 2 11.5 2C16.7467 2 21 6.2533 21 11.5Z";
     pub const BACK: &str = "M15 5L9 12L15 19";
+    pub const GEAR: &str = "M15 12C15 13.657 13.657 15 12 15C10.343 15 9 13.657 9 12C9 10.343 10.343 9 12 9C13.657 9 15 10.343 15 12Z|M13.765 2.152C13.398 2 12.932 2 12 2C11.068 2 10.602 2 10.235 2.152C9.745 2.355 9.355 2.745 9.152 3.235C9.06 3.458 9.023 3.719 9.009 4.098C8.996 4.655 8.698 5.166 8.219 5.451C7.733 5.723 7.141 5.727 6.652 5.459C6.316 5.281 6.073 5.183 5.832 5.151C5.306 5.082 4.775 5.224 4.354 5.547C4.04 5.79 3.806 6.193 3.34 7C2.874 7.807 2.64 8.21 2.589 8.605C2.52 9.131 2.662 9.663 2.985 10.084C3.133 10.276 3.34 10.437 3.661 10.639C4.134 10.936 4.438 11.442 4.438 12C4.438 12.558 4.134 13.064 3.661 13.36C3.34 13.563 3.132 13.724 2.985 13.916C2.662 14.337 2.52 14.869 2.589 15.395C2.641 15.789 2.874 16.193 3.339 17C3.806 17.807 4.039 18.21 4.354 18.453C4.775 18.776 5.307 18.918 5.833 18.849C6.073 18.817 6.316 18.719 6.652 18.541C7.141 18.273 7.733 18.277 8.219 18.549C8.702 18.829 8.989 19.344 9.009 19.902C9.023 20.282 9.059 20.542 9.152 20.765C9.355 21.255 9.745 21.645 10.235 21.848C10.602 22 11.068 22 12 22C12.932 22 13.398 22 13.765 21.848C14.255 21.645 14.645 21.255 14.848 20.765C14.94 20.542 14.977 20.282 14.991 19.902C15.011 19.344 15.298 18.828 15.781 18.549C16.267 18.277 16.859 18.273 17.348 18.541C17.684 18.719 17.927 18.817 18.167 18.849C18.693 18.918 19.225 18.776 19.646 18.453C19.961 18.211 20.194 17.807 20.66 17C21.126 16.193 21.36 15.79 21.411 15.395C21.48 14.869 21.338 14.337 21.015 13.916C20.867 13.724 20.66 13.563 20.339 13.361C19.863 13.072 19.569 12.557 19.562 12C19.562 11.442 19.866 10.936 20.339 10.64C20.66 10.437 20.868 10.276 21.015 10.084C21.338 9.663 21.48 9.131 21.411 8.605C21.359 8.211 21.126 7.807 20.661 7C20.194 6.193 19.961 5.79 19.646 5.547C19.225 5.224 18.693 5.082 18.167 5.151C17.927 5.183 17.684 5.281 17.347 5.459C16.858 5.726 16.267 5.723 15.781 5.451C15.302 5.166 15.004 4.655 14.991 4.098C14.977 3.718 14.941 3.458 14.848 3.235C14.645 2.745 14.255 2.355 13.765 2.152Z";
 }
 /// The Return key's arrow, on the same 24 by 24 grid.
 const RETURN: &str = "M19 6V13H5M10 8L5 13L10 18";
+/// The window of the new design in the small picture of it, which is 160 by 84.
+const SHELL: &str =
+    "M30 76H130C126.667 76 125 74.333 125 71V34C125 28.667 122.333 26 117 26H43C37.667 26 35 28.667 35 34V71C35 74.333 33.333 76 30 76Z";
 
 #[derive(Debug, PartialEq)]
 enum Segment {
@@ -860,8 +867,8 @@ mod tests {
             [Move(1., 2.), Line(3., 2.), Line(3., 4.), Line(5., 6.), Curve([1., 2., 3., 4., 5., 6.]), Close]
         );
         assert_eq!(segments("M1 2Q3"), [Move(1., 2.)]);
-        for icon in [solar::HEADPHONES, solar::MICROPHONE, solar::SPEAKER, solar::VOLUME, solar::WINDOW, solar::SEARCH, solar::BACK, RETURN]
-        {
+        let icons = [solar::HEADPHONES, solar::MICROPHONE, solar::SPEAKER, solar::VOLUME, solar::WINDOW, solar::SEARCH, solar::BACK];
+        for icon in icons.into_iter().chain([solar::GEAR, RETURN, SHELL]) {
             for line in icon.split('|') {
                 let found = segments(line);
                 assert_eq!(found.len(), line.chars().filter(|c| c.is_alphabetic()).count());
