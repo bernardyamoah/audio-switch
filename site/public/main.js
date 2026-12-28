@@ -30,4 +30,22 @@ const moveIn = (rows, id, key) => {
   return next[Math.min(rows[at].findIndex((card) => card.id === id), next.length - 1)]
 }
 
+const soft = (from, to, x) => {
+  const part = Math.max(0, Math.min(1, (x - from) / (to - from)))
+  return part * part * (3 - 2 * part)
+}
+// how much of a dot may show at a place in its canvas: nothing behind words. With a footer it is the canvas at the end of the page
+const clearAt = ({ width, height, footer }, x, y) => {
+  const small = width <= 760
+  const aside = Math.abs(x - width / 2)
+  const half = (Math.min(width, 1200) - 48) / 2
+  if (footer) {
+    const between = small ? 0 : half - 230 - aside
+    return soft(0, 140, y) * soft(0, 40, Math.max(height - footer + 38 - y, between, aside - half - 8))
+  }
+  const calm = soft(0.72, 1.5, Math.hypot(aside / (small ? 215 : 430), (y - (small ? 250 : 235)) / (small ? 215 : 200)))
+  const words = soft(0, 70, Math.max(aside - (small ? 999 : 320), Math.abs(y - 255) - 165))
+  return calm * words * soft(height, height - 220, y) * soft(56, 130, y)
+}
+
 document.documentElement.classList.add(`on-${systemOf(navigator)}`)

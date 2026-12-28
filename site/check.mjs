@@ -1,11 +1,11 @@
 // node check.mjs
 import assert from 'node:assert'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 
 const read = (name) => readFileSync(new URL(`public/${name}`, import.meta.url), 'utf8')
 const code = read('main.js')
-const { systemOf, isShortcut, matching, nextAfter, moveIn } = runInNewContext(`${code};({ systemOf, isShortcut, matching, nextAfter, moveIn })`, {
+const { systemOf, isShortcut, matching, nextAfter, moveIn, clearAt } = runInNewContext(`${code};({ systemOf, isShortcut, matching, nextAfter, moveIn, clearAt })`, {
   navigator: {},
   document: { documentElement: { classList: { add() {} } } },
 })
@@ -39,8 +39,19 @@ assert.equal(moves('b'), 'cace')
 assert.equal(moves('c'), 'dbda')
 assert.equal(moves('f'), 'aebc')
 
+// no dot behind the headline, the buttons or the footer's words, but some beside them
+for (const width of [320, 390, 760, 761, 1440, 1920]) {
+  const [top, end] = [{ width, height: 900 }, { width, height: 640, footer: 126 }]
+  const edge = Math.max(16, width / 2 - 576)
+  const wide = width > 760 ? 310 : width / 2 - 16
+  for (const x of [0, wide / 2, wide]) for (const y of [116, 250, 410]) assert(!clearAt(top, width / 2 - x, y), `${width}: ${x}, ${y}`)
+  for (const x of [edge, edge + 165, width - edge - 145, width - edge]) for (const y of [566, 588]) assert(!clearAt(end, x, y), `${width}: ${x}, ${y}`)
+  assert(!clearAt(top, edge, 50) && clearAt(top, 2, 600) > 0.9 && clearAt(end, 2, 300) > 0.9)
+}
+
 const pages = readdirSync(new URL('public', import.meta.url)).filter((name) => name.endsWith('.html'))
 for (const page of pages) assert(read(page).match(/<footer[^]*<\/footer>/)?.[0].includes('href="/whats-new"'), page)
+for (const page of pages) for (const [, name] of read(page).matchAll(/src="\/(v\d+\/[^"]+)"/g)) assert(existsSync(new URL(`public/${name}`, import.meta.url)), name)
 assert(read('sitemap.xml').includes('<loc>https://audioswitch.bernardyamoah.com/whats-new</loc>'))
 
 const news = read('whats-new.html')
